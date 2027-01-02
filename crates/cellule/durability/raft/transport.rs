@@ -393,6 +393,7 @@ struct Registry {
     // Only enrolled IDs may be queued. A miss cannot introduce an address.
     requested_views: BTreeSet<NodeId>,
     fleet_trust: Option<Arc<crate::raft::fleet_catalog::FleetTrustSnapshot>>,
+    fleet_safety: Option<(DomainToken, watch::Receiver<crate::raft::discovery::Trust>)>,
     seed_peers: BTreeMap<NodeId, directory::SeedPeer>,
     router_refresh: Option<super::group_host::RouterRefreshClient>,
 }
@@ -429,7 +430,12 @@ impl Registry {
     }
 }
 
+#[cfg(test)]
+type StepFilter = Box<dyn Fn(GroupHistory, &Message) -> bool + Send + Sync>;
+
 struct State {
+    #[cfg(test)]
+    step_filter: parking_lot::Mutex<Option<StepFilter>>,
     performance: Arc<super::performance::Registry>,
     domain: DomainToken,
     runtime: CellGroupRuntime,
@@ -554,6 +560,8 @@ impl RaftTransport {
         let seed_recovery_memory = options.max_seed_recovery_bytes;
         let performance = runtime.log().performance();
         let state = Arc::new(State {
+            #[cfg(test)]
+            step_filter: Default::default(),
             performance,
             domain,
             runtime,
@@ -586,6 +594,7 @@ impl RaftTransport {
                 node_views: BTreeMap::new(),
                 requested_views: BTreeSet::new(),
                 fleet_trust: None,
+                fleet_safety: None,
                 seed_peers: BTreeMap::new(),
                 router_refresh: None,
             }),
@@ -640,6 +649,28 @@ impl RaftTransport {
             worker.listen_queries(query).await;
         })?;
         Ok(service)
+    }
+
+    /// Interrupt authenticated Raft frames on this listener, including
+    /// pooled connections. Application, catalog and gossip I/O stay live.
+    #[cfg(test)]
+    pub(crate) fn filter_steps(
+        &self,
+        filter: impl Fn(GroupHistory, &Message) -> bool + Send + Sync + 'static,
+    ) -> impl Drop + '_ {
+        struct Reset<'a>(&'a State);
+
+        impl Drop for Reset<'_> {
+            fn drop(&mut self) {
+                self.0.step_filter.lock().take();
+            }
+        }
+
+        let state = &self.handle.0;
+        let mut slot = state.step_filter.lock();
+        assert!(slot.is_none());
+        *slot = Some(Box::new(filter));
+        Reset(state)
     }
 
     pub fn control_address(&self) -> SocketAddr {
@@ -1079,6 +1110,37 @@ impl State {
         }
     }
 
+    fn check_session_trust(&self) -> Result<(), TransportError> {
+        let registry = self.registry.lock().map_err(|_| TransportError::Closed)?;
+        self.admit(&registry)?;
+        registry.require_current_trust()
+    }
+
+    // A handshake can span the trust deadline. Check both edges, without
+    // changing the lifetime or quorum checks of existing Raft streams.
+    async fn new_session<T>(
+        &self,
+        handshake: impl Future<Output = std::io::Result<T>>,
+        classify: fn(std::io::Error) -> TransportError,
+    ) -> Result<T, TransportError> {
+        self.check_session_trust()?;
+        let session = handshake.await.map_err(classify)?;
+        self.check_session_trust()?;
+        Ok(session)
+    }
+
+    async fn connect_tls(
+        &self,
+        name: rustls::pki_types::ServerName<'static>,
+        socket: metrics::Socket<TcpStream>,
+    ) -> Result<tokio_rustls::client::TlsStream<metrics::Socket<TcpStream>>, TransportError> {
+        self.new_session(
+            tokio_rustls::TlsConnector::from(self.tls.client.clone()).connect(name, socket),
+            |e| TransportError::Tls(e.to_string()),
+        )
+        .await
+    }
+
     async fn receive_connection(
         self: Arc<Self>,
         stream: TcpStream,
@@ -1088,12 +1150,12 @@ impl State {
         let stream = self.observed_socket(stream, lane.into());
         let acceptor = tokio_rustls::TlsAcceptor::from(self.tls.server.clone());
         let stream = self
-            .bounded(None, async {
-                acceptor
-                    .accept(stream)
-                    .await
-                    .map_err(|e| TransportError::Tls(e.to_string()))
-            })
+            .bounded(
+                None,
+                self.new_session(acceptor.accept(stream), |e| {
+                    TransportError::Tls(e.to_string())
+                }),
+            )
             .await?;
         let mut stream = BufReader::with_capacity(READ_AHEAD, stream);
         let mut replies = Vec::new();
@@ -1236,6 +1298,9 @@ impl State {
                 return Err(TransportError::Replay);
             }
             let host = header.route.source_host()?;
+            if source_host.is_none() {
+                self.check_session_trust()?;
+            }
             if source_host.as_ref().is_some_and(|h| *h != host) {
                 return Err(TransportError::StalePeer);
             }
@@ -1278,6 +1343,13 @@ impl State {
             let message = header.verify_body(&body, &self.options)?;
             // Routing/configuration may have changed while reading the body.
             self.authorize(&header)?;
+            #[cfg(test)]
+            if let Some(allow) = self.step_filter.lock().as_ref() {
+                let (source, _) = header.route.decode_group()?;
+                if !allow(source.scope, &message) {
+                    return Err(TransportError::Timeout);
+                }
+            }
             let admission = self.performance.timer(match lane {
                 Lane::Control => Operation::ControlAdmit,
                 Lane::Data => Operation::DataAdmit,

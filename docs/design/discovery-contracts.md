@@ -84,23 +84,26 @@ immediately. Preserve independent storage fencing on local boot loss.
 
 ## Resolve, authenticate and reuse
 
-The opt-in application reader groups concurrent work for the same scope,
-permissions, key, verification phase and invalidation epoch. Bound waiters,
-bytes and queue time. Cancel work when the last waiter leaves. Keep lease
-and storage safety readers independent of application traffic.
+Group concurrent application reads by scope, permissions, key, phase and invalidation epoch.
+Bound waiters, bytes and queue time. Cancel work when the last waiter leaves.
+Keep lease and storage safety readers independent of application traffic.
 
 | Input | Reuse rule |
 | --- | --- |
 | Foca event | Coalesce by active dependency. An ordinary probe uses local addresses. Never issue a GET per rumor or scan the bucket |
 | Immutable page | Shared service reads retain up to 128 [index pages](../../crates/cellule/durability/raft/fleet_catalog/index.rs) per verified head and execution domain. Recheck digest, type and path on every use. Reject mixed roots, regressions and missing pages |
+| Certificate denials | Reuse one verified [list](../../crates/cellule/durability/raft/fleet_catalog/revocation.rs) by catalog, execution domain and digest. Check the authenticated caller leaf against the server admission cut. A changed digest requires a verified replacement |
 | Mutable pin, head or availability without a grant | Group waiters before starting the read. A caller whose verification point falls after dispatch needs the next read. Charge each original deadline |
+| Named candidate | In `Configured` or `Granted`, a cursor may suggest a boot. Check the full name index digest in the exact pre-dial cut. Refresh changed pages before TLS. Never reuse authority across credential, policy or process changes |
 | Denial or replacement | Advance the invalidation epoch, purge affected routes and reject late results. Never pool across a credential or process change |
 
 - Verify before dialing, after the challenge and on the server. Keep the earliest expiry.
+- Start the [named cursor](../../crates/cellule/durability/raft/fleet_catalog/service_names.rs) at the observer's index position or a random seek key for standalone callers. Only verified catalog entries are eligible.
 - For stable signed batches, upgrade all writers, then call [open_service_read_grants](../../crates/cellule/durability/raft/fleet_catalog/service_grants.rs) with a fresh request. Set shared readers to `Granted`.
 - An open gate protects authority for two seconds from read start. A carried pulse needs the identical signed original, version and clock samples. Failed refreshes refuse admission.
 - Before changing a binding, denial, issuer policy or grant, close the gate by CAS and drain for 3,001 ms including clock uncertainty. Budget for this delay on every retry. Keep gate objects with the catalog.
 - A closed gate restores fresh reads after outstanding grants expire. Reconcile uncertain writes before rearming. Use `Direct` to bypass grants immediately on a reader.
+- An explicitly trusted [read relay](multi-raft/service-read-relay.md) may verify signed batches for client resolve and confirm. Preserve the earlier wall expiry and charge the full round trip. Providers still verify admission independently.
 
 Batch only service heartbeats. The current
 [per-node path](../../crates/cellule/durability/raft/fleet_catalog/service_availability.rs)

@@ -247,11 +247,22 @@ async fn execute(options: &options::Options) -> Result<Value> {
                 || (page.partitions == 1 && page.remote_participants != 0)
                 || page.members.len() > *limit
                 || page.observed_peers > page.eligible_peers
+                || page.rollout.as_ref().is_some_and(|r| {
+                    r.overlap_ready > r.participants
+                        || r.leaves_ready > r.overlap_ready
+                        || r.retired > r.leaves_ready
+                        || r.managed_inbound_recent.is_some() != r.managed_outbound_recent.is_some()
+                        || (r.managed_inbound_recent.is_some()
+                            && (!page.fresh || r.retired == r.leaves_ready))
+                })
                 || page.feed_replies > page.feed_requests
                 || page.renewal_samples > page.feed_requests
                 || page.missing_requests > page.feed_requests - page.renewal_samples
                 || page.missing_failures > page.missing_requests
                 || page.missing_failures > page.failed_connections
+                || page
+                    .missing_growth_deferred
+                    .is_some_and(|count| count > page.missing_deferred)
             {
                 return Err(unavailable());
             }

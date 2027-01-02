@@ -21,6 +21,13 @@ pub struct ObjectTraffic {
     pub failures: u64,
     pub cancelled: u64,
     pub attempted_write_bytes: u64,
+    /// Completed PUTs with a successful adapter response. A lost reply
+    /// can leave a stored version outside this count.
+    pub confirmed_puts: u64,
+    pub confirmed_write_bytes: u64,
+    /// Only definite conditional rejections count here. A cancellation
+    /// or a storage error gives no proof that a version was not created.
+    pub rejected_write_bytes: u64,
     pub read_bytes: u64,
     pub elapsed_us: u64,
     pub slowest_us: u64,
@@ -73,6 +80,13 @@ pub(crate) enum CatalogPurpose {
 }
 
 impl CatalogPurpose {
+    #[cfg(test)]
+    pub(crate) fn is_managed_trust() -> bool {
+        PURPOSE
+            .try_with(|purpose| *purpose == Self::ManagedTrust)
+            .unwrap_or(false)
+    }
+
     /// Applies only while polling this future. The innermost scope owns
     /// the attempt even when another waiter polls or cancels the future.
     pub(crate) fn during<F: std::future::Future>(
@@ -146,6 +160,7 @@ pub(super) struct Attempt<'a> {
     done: bool,
     failed: bool,
     conflict: bool,
+    write_bytes: Option<u64>,
     bytes: u64,
 }
 
@@ -188,6 +203,10 @@ impl<'a> Attempt<'a> {
             done: false,
             failed: false,
             conflict: false,
+            write_bytes: match op {
+                Operation::Put(size, _) => Some(size as u64),
+                _ => None,
+            },
             bytes: 0,
         }
     }
@@ -218,6 +237,14 @@ impl Drop for Attempt<'_> {
             row.cancelled += u64::from(!self.done);
             row.failures += u64::from(self.failed);
             row.conflicts += u64::from(self.conflict);
+            if let Some(bytes) = self.write_bytes {
+                if self.conflict {
+                    row.rejected_write_bytes = row.rejected_write_bytes.saturating_add(bytes);
+                } else if self.done && !self.failed {
+                    row.confirmed_puts += 1;
+                    row.confirmed_write_bytes = row.confirmed_write_bytes.saturating_add(bytes);
+                }
+            }
             row.read_bytes = row.read_bytes.saturating_add(self.bytes);
             row.elapsed_us = row.elapsed_us.saturating_add(elapsed);
             row.slowest_us = row.slowest_us.max(elapsed);
@@ -236,6 +263,15 @@ fn meters_distinguish_contention_from_failure_and_cancellation() {
         let mut put = submit("root/fleet/availability/node", Operation::Put(35, true));
         put.conflict();
         put.finish(&Ok(()));
+        let mut uncertain = submit(
+            "root/fleet/availability-batches/shard",
+            Operation::Put(27, true),
+        );
+        uncertain.finish(&Err::<(), _>(anyhow::anyhow!("lost reply")));
+        let _pending = submit(
+            "root/fleet/availability-batches/shard",
+            Operation::Put(39, true),
+        );
         let mut history = submit(
             "root/fleet/availability-batches/shard",
             Operation::Get(true),
@@ -262,14 +298,58 @@ fn meters_distinguish_contention_from_failure_and_cancellation() {
         (1, 1, 0)
     );
     assert_eq!(individual.attempted_write_bytes, 35);
+    assert_eq!(individual.rejected_write_bytes, 35);
+    assert_eq!(individual.confirmed_puts, 0);
     let batch = totals.batches;
     assert_eq!((batch.heads, batch.historical_heads), (2, 1));
     assert_eq!(
         (batch.gets, batch.historical_gets, batch.read_bytes),
         (1, 1, 99)
     );
-    assert_eq!((batch.failures, batch.cancelled), (1, 0));
+    assert_eq!((batch.failures, batch.cancelled), (2, 1));
+    assert_eq!(batch.attempted_write_bytes, 66);
+    assert_eq!((batch.confirmed_puts, batch.conflicts), (0, 0));
+    assert_eq!(
+        (batch.confirmed_write_bytes, batch.rejected_write_bytes),
+        (0, 0)
+    );
     assert_eq!((totals.authority.gets, totals.authority.cancelled), (1, 1));
+}
+
+#[tokio::test]
+async fn rejected_heartbeat_keeps_attempt_cost_without_a_version() -> anyhow::Result<()> {
+    let domain = crate::asyncrt::ExecutionDomain::new(tokio::runtime::Handle::current());
+    let directory = tempfile::tempdir()?;
+    let result = domain
+        .run(CatalogPurpose::Heartbeat.during(async {
+            let bucket = super::Bucket::open_dev(&directory.path().join("heartbeat.sqlite"))?
+                .metered(domain.services().domain_token().unwrap());
+            let key = "root/fleet/availability-batches/shard";
+            let original = bucket.put_cas(key, vec![1; 31], None).await?.unwrap();
+            assert!(bucket
+                .put_cas(key, vec![2; 17], Some(&original))
+                .await?
+                .is_some());
+            assert!(bucket
+                .put_cas(key, vec![3; 29], Some(&original))
+                .await?
+                .is_none());
+            assert_eq!(bucket.get(key).await?.unwrap().0.as_ref(), &[2; 17]);
+            let totals = bucket.traffic();
+            for row in [totals.batches, totals.activity.heartbeat] {
+                assert_eq!((row.puts, row.conditional_puts, row.conflicts), (3, 3, 1));
+                assert_eq!((row.failures, row.cancelled), (0, 0));
+                assert_eq!((row.confirmed_puts, row.confirmed_write_bytes), (2, 48));
+                assert_eq!(
+                    (row.attempted_write_bytes, row.rejected_write_bytes),
+                    (77, 29)
+                );
+            }
+            Ok::<_, anyhow::Error>(())
+        }))
+        .await?;
+    domain.shutdown().await;
+    result
 }
 
 #[test]

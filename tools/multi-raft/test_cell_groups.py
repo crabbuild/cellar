@@ -16,6 +16,7 @@ import unittest
 from unittest.mock import patch
 
 import cell_groups
+from test_named_service_evidence import service_windows
 
 
 def queue_observations(per_queue_in_flight=1):
@@ -84,6 +85,9 @@ class SqlCampaignTests(unittest.TestCase):
                     self.assertEqual("--nocapture" in argv,
                                      selection in ("rustfs_queue_load_preserves_acknowledged_messages",
                                                    "rustfs_queue_four_in_flight_preserves_acknowledged_messages"))
+                if suite == "foca-availability":
+                    self.assertIn("--show-output", argv)
+                    self.assertNotIn("--nocapture", argv)
                 if suite in ("native-docker", "controller-provider", "ordinary-filesystem", "filesystem-conformance", "named-bindings", "workflow-deletion", "provider-journals", "binding-capacity", "binding-ack-recovery", "binding-settlement-output-loss", "binding-settlement", "binding-settlement-diagnostic", "live-binding-recovery", "ordinary-kv-bindings", "ordinary-alarms", "ordinary-workflows", "workflow-lifecycle", "auxiliary-streams", "shared-websockets", "shared-worker-loader", "javascript-websockets", "python-websockets", "shared-tcp-sockets", cell_groups.KV_PAYLOAD_SUITE):
                     self.assertIn("--show-output", argv)
                     self.assertNotIn("--nocapture", argv)
@@ -98,6 +102,8 @@ class SqlCampaignTests(unittest.TestCase):
                     retained.write_bytes(b"changed after capture")
                 body = ("test result: ok. 0 passed; 0 failed; 0 ignored;\n" if fault == "zero"
                         else f"test {selection} ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored;\n")
+                if selection == cell_groups.named_service_evidence.RUSTFS_CASE and not fault:
+                    body = service_windows() + body
                 if selection in ("rustfs_queue_load_preserves_acknowledged_messages",
                                  "rustfs_queue_four_in_flight_preserves_acknowledged_messages"):
                     per_queue = 2 if "four_in_flight" in selection else 1
@@ -165,11 +171,32 @@ class SqlCampaignTests(unittest.TestCase):
                     "node_discovery::rustfs_lease_discovery_replaces_a_crashed_writer_at_the_same_address"))
             if suite == "foca-availability":
                 self.assertTrue(probe.call_args.kwargs["versioned"])
+                self.assertNotIn("three-voter", record["limitations"])
+                self.assertIn("foreground client", record["limitations"])
+                if not fault:
+                    saved = record["service_windows"]
+                    ledger = output / saved["path"]
+                    self.assertEqual(saved["sha256"], cell_groups.sha(ledger))
+                    self.assertEqual(saved["records"], 36)
+                    self.assertEqual(json.loads(ledger.read_text())["summary"], saved["summary"])
+                    self.assertEqual(saved["summary"]["Generated"]["completed"], 144)
+                elif fault == "windows":
+                    self.assertNotIn("service_windows", record)
+                    self.assertEqual(record["evidence_failures"][0]["case"],
+                                     cell_groups.named_service_evidence.RUSTFS_CASE)
                 self.assertIn("service_registration::sdk::rustfs_generated_client_follows_live_scale_out_and_withdrawal",
+                              cases)
+                self.assertIn("service_registration::sdk::rotation::rustfs_caller_rotation_and_revocation_preserve_admitted_work",
+                              cases)
+                self.assertIn("service_registration::sdk::named::rustfs_named_calls_verify_each_route_under_concurrent_selection",
+                              cases)
+                self.assertIn("service_registration::sdk::readers::rustfs_independent_readers_verify_named_rpc_through_scale_and_fallback",
                               cases)
                 self.assertIn("service_registration::application::rustfs_heartbeat_renews_through_two_unavailable_writers",
                               cases)
                 self.assertIn("service_registration::application::rustfs_bounded_grants_reject_a_dial_across_independent_revocation",
+                              cases)
+                self.assertIn("service_registration::application::relay::rustfs_service_relay_confirms_signed_boot_and_rejects_revoked_reader",
                               cases)
                 self.assertIn("service_registration::application::rustfs_heartbeat_cutover_and_rollback_fence_delayed_writers",
                               cases)
@@ -207,14 +234,16 @@ class SqlCampaignTests(unittest.TestCase):
                 self.assertEqual(record["status"], "FAILED")
                 self.assertEqual(len(executed), len(cases) if keep_going else 1)
                 if keep_going:
-                    self.assertEqual(record["failed_cases"], list(cases))
+                    expected_failures = ([cell_groups.named_service_evidence.RUSTFS_CASE]
+                                         if fault == "windows" else list(cases))
+                    self.assertEqual(record["failed_cases"], expected_failures)
             else:
                 self.assertEqual(record["status"], "PASSED")
                 self.assertEqual(executed, list(cases))
                 summary = json.loads(report.getvalue().splitlines()[-1])
                 self.assertEqual(summary["image_modes_per_case"],
                                  None if suite == "native-docker" else
-                                 0 if suite in ("immutable-payloads", "foca-fleet") else
+                                 0 if suite in ("immutable-payloads", "foca-fleet", "foca-availability") else
                                  1 if suite in (
                                      "binding-capacity", "binding-settlement-diagnostic",
                                      "managed-shutdown-retirement", "python-dependent-typed-rpc",
@@ -418,6 +447,7 @@ class DiscoveryCampaignTests(unittest.TestCase):
     def test_availability_uses_independent_store_prefixes_and_exact_selectors(self):
         self.campaign(suite="foca-availability")
         self.campaign("zero", "foca-availability", keep_going=True)
+        self.campaign("windows", "foca-availability", keep_going=True)
 
     def test_rotation_and_recovery_use_isolated_prefixes_and_frozen_operator(self):
         self.assertIn("bootstrap::lifecycle::recovery::rustfs_foca_interrupted_repair_preserves_writes_through_voter_replacement",

@@ -50,6 +50,7 @@ async fn independent_revoker_must_drain_even_after_a_lost_close() -> anyhow::Res
     };
     let writer = open()?;
     let reader = open()?;
+    let idle = open()?;
     let timeout = Duration::from_secs(8);
     let initial = writer.initialize(timeout).await?;
     let arm = request(&initial, 1);
@@ -60,8 +61,19 @@ async fn independent_revoker_must_drain_even_after_a_lost_close() -> anyhow::Res
     let revoke = request(&cut, 2);
     domain
         .run(async {
+            assert!(idle.service_grant(0).await?.is_some());
             let (_, start) = reader.service_grant(0).await?.unwrap();
             let before = reader.object_traffic().authority.gets;
+            assert_eq!(
+                reader.cached_service_page_cut(0)?.unwrap().revision(),
+                cut.revision()
+            );
+            assert!(reader.cached_service_page_cut(1)?.is_none());
+            assert!(writer.cached_service_page_cut(0)?.is_none());
+            {
+                let _refresh = reader.inner.heartbeat_io.grants.0.lock().await;
+                assert!(reader.cached_service_page_cut(0)?.is_none());
+            }
             assert_eq!(reader.service_grant(0).await?.unwrap().1, start);
             assert_eq!(reader.object_traffic().authority.gets, before);
             assert!(matches!(
@@ -80,6 +92,7 @@ async fn independent_revoker_must_drain_even_after_a_lost_close() -> anyhow::Res
             // A mode switch cannot recover the cached lease.
             assert!(reader.service_grant(1).await?.is_none());
             let closed = reader.object_traffic().authority.gets;
+            assert!(reader.cached_service_page_cut(1)?.is_none());
             assert!(reader.service_grant(1).await?.is_none());
             assert_eq!(reader.object_traffic().authority.gets, closed);
             let retry = sample();
@@ -88,6 +101,7 @@ async fn independent_revoker_must_drain_even_after_a_lost_close() -> anyhow::Res
                 .await?
                 .snapshot;
             assert!(sample().mono >= retry.mono + DRAIN_MS);
+            assert!(idle.cached_service_page_cut(0)?.is_none());
             assert!(denied.head.service_grants.is_none());
             assert!(reader.service_grant(0).await?.is_none());
             let fresh = writer

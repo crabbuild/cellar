@@ -708,6 +708,18 @@
       "category": "Design"
     },
     {
+      "path": "design/multi-raft/service-read-relay.md",
+      "title": "Distribute service reads",
+      "summary": "Share protected S3 reads across independent application hosts while retaining an exact check for each service connection.",
+      "roles": [
+        "builder",
+        "platform",
+        "operations",
+        "team"
+      ],
+      "category": "Design"
+    },
+    {
       "path": "design/shared-discovery.md",
       "title": "Shared discovery for Fleet and Multi-Raft",
       "summary": "Register workloads automatically and connect callers to verified services as discovery, storage and Raft groups grow independently.",

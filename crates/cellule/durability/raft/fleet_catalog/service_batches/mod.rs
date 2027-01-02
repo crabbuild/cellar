@@ -2,6 +2,7 @@
 
 //! An opt-in writer for listener-owned availability. A cohort shares one
 //! CAS and one confirmation. The catalog remains the publication authority.
+pub(super) mod relay;
 mod rollout;
 pub use rollout::FleetHeartbeatChange;
 
@@ -303,9 +304,11 @@ impl Publications {
 }
 
 pub(super) struct HeartbeatIo {
+    pub(super) relay: Option<Arc<relay::Client>>,
     pub(super) maintenance: service_observations::Queue<(Head, String)>,
     publications: parking_lot::Mutex<Publications>,
     pub(super) grants: service_grants::Grants,
+    pub(super) service_denials: super::revocation::ServiceDenials,
     pub(super) projections: discovery_services::Projections,
     pub(super) pages: index::ServicePages,
     pub(super) individual: super::service_availability::WriteSlots,
@@ -329,7 +332,9 @@ impl Default for HeartbeatIo {
                 SHARDS * (2 * ROWS + 1),
             ),
             publications: Default::default(),
+            relay: None,
             grants: Default::default(),
+            service_denials: Default::default(),
             projections: Default::default(),
             pages: Default::default(),
             individual: Default::default(),
@@ -1346,7 +1351,7 @@ impl FleetCatalog {
                     .read_service_state(node, ReadPurpose::Confirm(None))
                     .await?;
             }
-            let Some((endpoint, receipt)) = state else {
+            let Some((endpoint, receipt, _)) = state else {
                 return Err(FleetCatalogError::Conflict);
             };
             pulse.verify(&endpoint, grant)?;

@@ -95,10 +95,7 @@ impl State {
                         let name =
                             rustls::pki_types::ServerName::try_from(pool.peer.server_name.clone())
                                 .map_err(|_| TransportError::Identity)?;
-                        let tls = tokio_rustls::TlsConnector::from(self.tls.client.clone())
-                            .connect(name, tcp)
-                            .await
-                            .map_err(|e| TransportError::Tls(e.to_string()))?;
+                        let tls = self.connect_tls(name, tcp).await?;
                         let exporter = tls
                             .get_ref()
                             .1

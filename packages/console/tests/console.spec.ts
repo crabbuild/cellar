@@ -2652,7 +2652,7 @@ test("disk inspection shows the frozen generation and inbound obligations", asyn
   await expect(panel).toContainText("planned-stop")
 })
 
-async function openDiscovery(page: Page) {
+async function openDiscovery(page: Page, beforeFirstAttempt = false) {
   await page.clock.install()
   const sample = {
     stall: false,
@@ -2719,6 +2719,8 @@ async function openDiscovery(page: Page) {
           leaves_ready: 17,
           retired: 0,
           paused_for_disruption: false,
+          managed_inbound_recent: second ? undefined : false,
+          managed_outbound_recent: second ? undefined : true,
         },
         partition: 2,
         partitions: 4,
@@ -2737,9 +2739,14 @@ async function openDiscovery(page: Page) {
         dropped_frames: 0,
         feed_requests: 64,
         renewal_samples: 17,
-        missing_requests: 10,
-        missing_failures: 2,
+        missing_requests: beforeFirstAttempt ? 0 : 10,
+        missing_failures: beforeFirstAttempt ? 0 : 2,
         missing_deferred: 4,
+        missing_growth_deferred: second
+          ? undefined
+          : beforeFirstAttempt
+            ? 4
+            : 3,
         feed_replies: 61,
         backoff_reason: "timer_lag",
         renewals: 2,
@@ -2858,6 +2865,17 @@ test("Foca policy pins the sample, permits stale suspension and never retries an
   expect(requests).toHaveLength(2)
 })
 
+test("Foca shows growth deferrals before the first direct request", async ({
+  page,
+}) => {
+  await openDiscovery(page, true)
+  await expect(
+    page.getByText(
+      "Missing peers since startup · 0 direct requests · 0 failed · 4 deferred (4 while membership grew)"
+    )
+  ).toBeVisible()
+})
+
 test("Foca observations page by observer and surface expired trust", async ({
   page,
 }) => {
@@ -2882,7 +2900,7 @@ test("Foca observations page by observer and surface expired trust", async ({
   ).toBeVisible()
   await expect(
     page.getByText(
-      "Missing peers since startup · 10 direct requests · 2 failed · 4 deferred"
+      "Missing peers since startup · 10 direct requests · 2 failed · 4 deferred (3 while membership grew)"
     )
   ).toBeVisible()
   await expect(page.getByText("Local gossip backoff · timer lag")).toBeVisible()
@@ -2894,6 +2912,11 @@ test("Foca observations page by observer and surface expired trust", async ({
   ).toBeVisible()
   await expect(page.getByText("Trust rollout · In progress")).toBeVisible()
   await expect(page.getByText(/17 verified new leaves/)).toBeVisible()
+  await expect(
+    page.getByText(
+      "Managed traffic in the last 30 seconds · inbound missing · outbound seen"
+    )
+  ).toBeVisible()
   await page.getByText("Observer credentials at sample time").click()
   await expect(page.getByText("de".repeat(32))).toBeVisible()
   await expect(page.getByText("bc".repeat(32))).toBeVisible()
@@ -2903,11 +2926,13 @@ test("Foca observations page by observer and surface expired trust", async ({
   await expect(page.getByText("Revoked", { exact: true })).toBeVisible()
   await expect(page.getByText("bb".repeat(16))).toBeVisible()
   await page.getByRole("button", { name: "Next peers" }).click()
+  await expect(page.getByText(/Managed traffic in the last/)).toHaveCount(0)
   await expect(
     page.getByText("Restore catalog access and check the local boot.")
   ).toBeVisible()
   await expect(page.getByText("Trust rollout · Last known state")).toBeVisible()
   await expect(page.getByText(/Local gossip backoff/)).toHaveCount(0)
+  await expect(page.getByText(/while membership grew/)).toHaveCount(0)
   const service = page.getByText("Service only", { exact: true })
   if (!(await service.isVisible()))
     await page.getByText("Eligible peers", { exact: true }).click()

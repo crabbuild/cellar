@@ -16,8 +16,14 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 mod generated;
 #[path = "raft_service_load.rs"]
 mod load;
+#[path = "raft_named_authority.rs"]
+mod named;
 #[path = "raft_service_node.rs"]
 mod node;
+#[path = "raft_named_load.rs"]
+mod readers;
+#[path = "raft_caller_rotation.rs"]
+mod rotation;
 use generated::{
     InventoryRegistration, InventoryService, InventoryServiceHandler, ReserveRequest,
     ReserveResponse,
@@ -43,17 +49,22 @@ struct Platform {
 }
 
 impl Platform {
-    fn new() -> Result<Self> {
-        let application = issuer()?;
+    fn issue_caller(application: &Ca) -> Result<(FleetServiceCredentials, [u8; 32])> {
         let key = KeyPair::generate()?;
         let leaf =
-            CertificateParams::new(vec!["localhost".into()])?.signed_by(&key, &*application)?;
+            CertificateParams::new(vec!["localhost".into()])?.signed_by(&key, &**application)?;
         let fingerprint = Sha256::digest(leaf.der().as_ref()).into();
         let caller = FleetServiceCredentials::new(
             vec![application.der().clone()],
             vec![leaf.der().clone()],
             PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
         )?;
+        Ok((caller, fingerprint))
+    }
+
+    fn new() -> Result<Self> {
+        let application = issuer()?;
+        let (caller, fingerprint) = Self::issue_caller(&application)?;
         Ok(Self {
             root: tempfile::tempdir()?,
             discovery: issuer()?,
@@ -64,13 +75,22 @@ impl Platform {
     }
 
     async fn builder(&self, f: &Fixture, id: u8, label: &str) -> Result<CelluleBuilder> {
+        self.builder_at(&f.catalog, id, label).await
+    }
+
+    async fn builder_at(
+        &self,
+        catalog: &FleetCatalog,
+        id: u8,
+        label: &str,
+    ) -> Result<CelluleBuilder> {
         let digest = Service::<InventoryService>::name("commerce", label)?.capability_digest();
-        self.with_digest(f, id, label, digest).await
+        self.with_digest(catalog, id, label, digest).await
     }
 
     async fn with_digest(
         &self,
-        f: &Fixture,
+        catalog: &FleetCatalog,
         id: u8,
         label: &str,
         digest: [u8; 32],
@@ -86,14 +106,14 @@ impl Platform {
         };
         let enrollment = FleetServiceEnrollment {
             spec,
-            reservation: request(id, f.catalog.read(TIMEOUT).await?.revision()),
+            reservation: request(id, catalog.read(TIMEOUT).await?.revision()),
             replaces: None,
             campaign: None,
         };
         let discovery = self.discovery.clone();
         let application = self.application.clone();
         let fleet = Fleet::new(
-            &f.catalog,
+            catalog,
             enrollment,
             self.root.path().join(id.to_string()),
             "127.0.0.1:0".parse()?,
@@ -430,7 +450,7 @@ async fn managed_instances_share_one_boot_and_publish_independently() -> Result<
     let invalid = ServiceGroup::new("commerce").instance("inventory", "red", router("red")?)?;
     ensure!(Box::pin(
         hosts
-            .with_digest(&f, 2, "workers", digest)
+            .with_digest(&f.catalog, 2, "workers", digest)
             .await?
             .start_group(invalid)
     )
@@ -438,7 +458,7 @@ async fn managed_instances_share_one_boot_and_publish_independently() -> Result<
     .is_err());
     let workers = Box::pin(
         hosts
-            .with_digest(&f, 2, "workers", digest)
+            .with_digest(&f.catalog, 2, "workers", digest)
             .await?
             .start_group(group),
     )

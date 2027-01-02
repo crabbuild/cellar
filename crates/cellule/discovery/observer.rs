@@ -33,13 +33,14 @@ impl std::error::Error for Renewal {}
 
 pub(crate) enum Direction {
     Inbound,
-    Outbound,
-    OutboundMissing,
+    Outbound(Option<Feed>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Feed {
     Ordinary,
+    Cold,
+    Resumed,
     Supplemental,
     Missing,
 }
@@ -66,7 +67,19 @@ pub(crate) trait Observer {
 
     fn feed_request(&self, feed: Feed);
 
-    fn missing_deferred(&self);
+    fn missing_deferred(&self, growing: bool);
+
+    #[cfg(test)]
+    fn loopback_reduced(&self);
+
+    #[cfg(test)]
+    fn loopback_late(&self);
+
+    #[cfg(test)]
+    fn loopback_final_sample(&self);
+
+    #[cfg(test)]
+    fn dial_succeeded(&self, purpose: Option<Feed>);
 
     fn accepted_reply(&self, message: &foca::Message<Peer>);
 

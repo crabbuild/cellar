@@ -140,6 +140,54 @@ async fn change(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn targeted_authorizations_require_a_live_independent_poll() -> anyhow::Result<()> {
+    let fixture = Fixture::start(TransportOptions::default(), vec![]).await?;
+    let catalog = catalog(&fixture).await?;
+    let own = peer(1)?;
+    let auth = register(&catalog, &own, fixture.log.storage_instance()?, 11).await?;
+    let cut = auth.trust_snapshot(TIMEOUT).await?;
+    let transport = &fixture.transport;
+    let state = &transport.handle.0;
+    transport.install_fleet_trust(cut.clone())?;
+    let (tx, rx) = watch::channel((state.domain.mono_ms()?, cut.clone()));
+    transport.bind_fleet_safety(rx.clone())?;
+    assert_eq!(
+        transport.bind_fleet_safety(rx),
+        Err(TransportError::Refused)
+    );
+    transport.installed_fleet_node(own.node)?;
+    let handshake = state.new_session(
+        async {
+            // A regressed execution clock must also fail closed.
+            tx.send_replace((u64::MAX, cut.clone()));
+            Ok(())
+        },
+        TransportError::tls_handshake,
+    );
+    assert_eq!(handshake.await, Err(TransportError::StalePeer));
+    transport.install_refreshed_fleet_trust(cut.clone())?;
+    assert!(matches!(
+        transport.installed_fleet_node(own.node),
+        Err(TransportError::StalePeer)
+    ));
+    assert_eq!(
+        state
+            .new_session(
+                async { panic!("stale handshake polled") },
+                TransportError::tls_handshake
+            )
+            .await,
+        Err::<(), _>(TransportError::StalePeer)
+    );
+    tx.send_replace((state.domain.mono_ms()?, cut));
+    transport.installed_fleet_node(own.node)?;
+    state.check_session_trust()?;
+    drop(tx);
+    assert_eq!(state.check_session_trust(), Err(TransportError::StalePeer));
+    fixture.close().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn rooted_trust_rejects_unenrolled_views_and_changed_pins() -> anyhow::Result<()> {
     let fixture = Fixture::start(TransportOptions::default(), vec![]).await?;
     let catalog = catalog(&fixture).await?;

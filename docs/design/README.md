@@ -60,6 +60,7 @@ flowchart LR
 | [Foca discovery](multi-raft/gossip-discovery.md) | Using SWIM to prioritize endpoint checks without granting votes | Experimental |
 | [Discovery at tens of thousands of nodes](multi-raft/discovery-scale.md) | Partitioning registration, gossip and cross-partition lookups | Experimental |
 | [Service-only Foca listeners](multi-raft/service-listeners.md) | Publishing, resolving and withdrawing application services without storage admission | Experimental |
+| [Distribute service reads](multi-raft/service-read-relay.md) | Sharing protected S3 reads across independent callers with a trusted mTLS relay | Experimental |
 | [Foca operations](multi-raft/discovery-operations.md) | Rejoining safely, rotating credentials and bounding discovery work | Proposed |
 | [Fleet control and recovery](multi-raft/fleet-control.md) | Coordinating repairs, terminal proofs and overlapping failures | Proposed |
 | [Quorum operations](multi-raft/quorum-operations.md) | Diagnosing incidents, upgrading and restoring a large fleet | Proposed |

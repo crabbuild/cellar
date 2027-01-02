@@ -5,7 +5,8 @@
 use super::{
     super::{
         service_owner_tests, FleetDiscoveryListener, FleetServiceApplication,
-        FleetServiceCredentials, FleetServiceResolver, Monitor, Peer, RaftFocaOptions,
+        FleetServiceCredentials, FleetServiceName, FleetServiceResolver, Monitor, Peer,
+        RaftFocaOptions,
     },
     Fixture, Issuer, TIMEOUT,
 };
@@ -41,7 +42,14 @@ pub(super) mod benchmark;
 #[path = "cell_group_discovery_overload.rs"]
 mod overload;
 
+#[path = "cell_group_discovery_named.rs"]
+mod named;
+
+#[path = "cell_group_discovery_readers.rs"]
+mod readers;
+
 pub(super) enum Workload {
+    Named(Arc<std::sync::atomic::AtomicUsize>),
     Full(AssignmentLoad, benchmark::Meter),
     Load(AssignmentLoad),
     Churn(churn::Churn),
@@ -61,11 +69,13 @@ pub(super) enum Services {
 
 pub(super) struct Prepared {
     catalog: FleetCatalog,
+    name: Option<FleetServiceName>,
     metered: Option<Arc<super::fixture::fault::Store>>,
     batch: bool,
     load: Option<bool>,
     churn: Option<churn::Churn>,
     full: Option<benchmark::Meter>,
+    reader_count: usize,
     load_hosts: Vec<Monitor>,
     domain: Arc<ExecutionDomain>,
     remote: Handle,
@@ -115,7 +125,16 @@ impl Services {
             self,
             Self::Hybrid(_) | Self::Churn | Self::Full(_) | Self::Load { batch: true, .. }
         );
+        let reader_count = if matches!(self, Self::Full(_)) {
+            readers::configured_count()?
+        } else {
+            0
+        };
         let mut cohort = Prepared {
+            reader_count,
+            name: (matches!(self, Self::Registered(_)) || reader_count > 0)
+                .then(|| FleetServiceName::new("commerce", "inventory", NonZeroU16::MIN, [3; 32]))
+                .transpose()?,
             catalog: if batch {
                 first
                     .catalog
@@ -155,11 +174,12 @@ impl Services {
             cut.discovery_partition(owners.first().map_or(first.spec.node, |o| o.local));
         let mut target = None;
         for n in 20_001..=20_000 + count {
+            // Gossip closes the advertised socket during suspension. Use the
+            // fixture's non-ephemeral ports for service boots too, so outgoing
+            // application connections cannot take a published rejoin address.
             let socket = first
                 .domain
-                .spawn_on(&cohort.remote, async {
-                    TcpListener::bind("127.0.0.1:0").await
-                })?
+                .spawn_on(&cohort.remote, first.discovery_listener())?
                 .await??;
             let tls = options(socket.local_addr()?)?;
             let id = NodeId::new(n.to_be_bytes())?;
@@ -168,16 +188,24 @@ impl Services {
                 target = Some(cohort.pending.len());
             }
             if challenge || !matches!(self, Self::Mixed(_)) {
-                let reg = service_owner_tests::reserve(catalog, &mut cut, n).await?;
+                let reg = if let Some(name) = cohort.name {
+                    service_owner_tests::reserve_capability(
+                        catalog,
+                        &mut cut,
+                        n,
+                        name.capability_digest(),
+                    )
+                    .await?
+                } else {
+                    service_owner_tests::reserve(catalog, &mut cut, n).await?
+                };
                 // Issue one request before managed startup advances the head.
                 // The challenged owner must reconcile this real stale request.
                 let staged = challenge.then(|| service_owner_tests::request(&cut, (1 << 64) + n));
                 let restart = if challenge {
                     let next = first
                         .domain
-                        .spawn_on(&cohort.remote, async {
-                            TcpListener::bind("127.0.0.1:0").await
-                        })?
+                        .spawn_on(&cohort.remote, first.discovery_listener())?
                         .await??;
                     Some((options(next.local_addr()?)?, next))
                 } else {
@@ -405,7 +433,9 @@ impl Prepared {
         Fut: Future<Output = Result<Vec<Peer>>>,
     {
         if !self.batch {
-            return self.exercise_owners(monitors, exercise, None).await;
+            // Like the batched path, keep the registration and repair future
+            // out of the caller's frame while the RF3 scenario is polled.
+            return Box::pin(self.exercise_owners(monitors, exercise, None)).await;
         }
         use super::super::{FleetHeartbeatCredentials, FleetHeartbeatRoute};
         let mut params = rcgen::CertificateParams::new(Vec::<String>::new())?;
@@ -519,12 +549,14 @@ impl Prepared {
     {
         let Self {
             catalog,
+            name,
             metered,
             batch,
             load,
             mut churn,
             mut load_hosts,
             full,
+            reader_count,
             domain,
             remote,
             pending,
@@ -542,14 +574,28 @@ impl Prepared {
         let manual = published.len();
         let total = manual + reservations.len();
         let mut applications = Vec::new();
-        let targets = if load.is_some() { pending.len() } else { 1 };
+        let mut named = name
+            .map(|name| named::Probe::new(&catalog, name))
+            .transpose()?;
+        let targets = if load.is_some() || named.is_some() {
+            pending.len()
+        } else {
+            1
+        };
         for registration in pending.iter().take(targets) {
-            applications.push(ApplicationProbe::new(&catalog, &registration.reg, load)?);
+            applications.push(match &named {
+                Some(probe) => probe.provider(&catalog, &registration.reg)?,
+                None => ApplicationProbe::new(&catalog, &registration.reg, load)?,
+            });
         }
         let journals = tempfile::tempdir()?;
+        let reader_domains: Vec<_> = (0..reader_count)
+            .map(|_| ExecutionDomain::new(remote.clone()))
+            .collect();
+        let mut relay = None;
         let mut tasks = Vec::with_capacity(total);
         let start = mono_ms();
-        let outcome = async {
+        let outcome = Box::pin(async {
             let mut expected = Vec::with_capacity(total);
             let mut join_ms = Vec::new();
             let mut pending = pending.into_iter();
@@ -572,7 +618,7 @@ impl Prepared {
                             &domain,
                             &remote,
                             journals.path(),
-                            &mut applications[if load.is_some() { index } else { 0 }],
+                            &mut applications[if targets == 1 { 0 } else { index }],
                         )
                         .await
                         .with_context(|| format!("service registration {index}"))?
@@ -687,7 +733,8 @@ impl Prepared {
                 ))
                 .await
                 .context("pre-load fleet convergence")?;
-                let load = AssignmentLoad {
+                let mut load = AssignmentLoad {
+                    readers: None,
                     domain: domain.clone(),
                     remote: remote.clone(),
                     catalog: catalog.clone(),
@@ -701,12 +748,27 @@ impl Prepared {
                             .collect(),
                     ),
                 };
+                if !reader_domains.is_empty() {
+                    load.readers = Some(Arc::new(
+                        readers::Readers::open(
+                            &reader_domains,
+                            metered.as_ref().context("independent reader store")?,
+                            &applications[0].ca,
+                            name.context("independent reader service name")?,
+                            &load,
+                            &mut relay,
+                        )
+                        .await?,
+                    ));
+                }
                 Some(match full.as_ref() {
                     Some(meter) => Workload::Full(load, meter.clone()),
                     None => Workload::Load(load),
                 })
             } else if let Some(c) = churn {
                 Some(Workload::Churn(c))
+            } else if let Some(probe) = &named {
+                Some(Workload::Named(probe.completed.clone()))
             } else {
                 if let Some(store) = metered.as_ref() {
                     applications[0]
@@ -794,9 +856,15 @@ impl Prepared {
             let after = if full.is_some() {
                 exercise(monitors, expected, workload).await?
             } else {
-                applications[0]
-                    .during(expected[0], exercise(monitors, expected, workload))
-                    .await?
+                let repair = Box::pin(
+                    applications[0].during(expected[0], exercise(monitors, expected, workload)),
+                );
+                match &mut named {
+                    Some(probe) => {
+                        Box::pin(probe.during(&registered, &applications, repair)).await?
+                    }
+                    None => repair.await?,
+                }
             };
             ensure!(after.len() == total);
             let current = &after[..registered.len()];
@@ -826,10 +894,17 @@ impl Prepared {
                 registered.len()
             );
             Ok::<_, anyhow::Error>(())
-        }
+        })
         .await;
         // Shut down externally managed listeners together. Serialize actual
         // withdrawals on the shared head and join every task even on error.
+        for reader in reader_domains {
+            reader.shutdown().await;
+        }
+        let relay_result = match relay {
+            Some(r) => r.shutdown().await,
+            None => Ok(()),
+        };
         let drain = mono_ms();
         for (shutdown, _) in tasks.iter().skip(reservations.len()) {
             shutdown.send_replace(true);
@@ -863,9 +938,13 @@ impl Prepared {
             result?.with_context(|| format!("service listener {index} during drain"))?;
         }
         outcome?;
+        relay_result?;
         let elapsed = mono_ms() - drain;
         let cut = catalog.read(TIMEOUT).await?;
         ensure!(cut.discovery_service_count() as usize == manual);
+        if let Some(probe) = &mut named {
+            Box::pin(probe.withdrawn()).await?;
+        }
         for &(node, id) in &reservations {
             ensure!(catalog.resolve_service(node, TIMEOUT).await?.is_none());
             ensure!(catalog
@@ -1005,10 +1084,10 @@ fn heartbeat_window_counts_crossing_receipts_once() {
     assert_eq!(traffic.cut.paired_reads_since(after), 0);
 }
 
-// Exercise exactly one application in both profiles. The lookup has no
-// gossip dependency and keeps the same client and address across restart.
+// The exact probe keeps the same client and address across restart. Named
+// listeners have distinct leaves under their own shared application issuer.
 struct ApplicationProbe {
-    ca: Issuer,
+    ca: Arc<Issuer>,
     load: Option<bool>,
     ready: watch::Sender<bool>,
     resolver: FleetServiceResolver,
@@ -1031,9 +1110,20 @@ impl ApplicationProbe {
         service: &FleetServiceRegistration,
         load: Option<bool>,
     ) -> Result<Self> {
-        let mut params = rcgen::CertificateParams::new(Vec::<String>::new())?;
-        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
-        let ca = Issuer::self_signed(params, rcgen::KeyPair::generate()?)?;
+        Self::with_issuer(
+            catalog,
+            service,
+            load,
+            Arc::new(service_owner_tests::issuer()?),
+        )
+    }
+
+    fn with_issuer(
+        catalog: &FleetCatalog,
+        service: &FleetServiceRegistration,
+        load: Option<bool>,
+        ca: Arc<Issuer>,
+    ) -> Result<Self> {
         let spec = &service.reservation.spec;
         let resolver = FleetServiceResolver::new(
             catalog,
@@ -1150,17 +1240,26 @@ impl ApplicationProbe {
     ) -> Result<u64> {
         asyncrt::timeout(Duration::from_secs(6), async {
             let mut session = resolver.connect(Duration::from_secs(5)).await?;
-            ensure!(session.endpoint.boot == peer.boot && session.endpoint.process == peer.process);
-            ensure!(Some(session.endpoint.address) == address);
-            let connected = mono_ms();
-            session.stream.write_u8(9).await?;
-            session.stream.flush().await?;
-            let mut process = [0; 16];
-            session.stream.read_exact(&mut process).await?;
-            ensure!(process == peer.process.bytes());
-            Ok(connected)
+            Self::echo(&mut session, address, peer).await
         })
         .await?
+    }
+
+    async fn echo(
+        session: &mut crate::raft::discovery::FleetServiceConnection,
+        address: Option<SocketAddr>,
+        peer: Peer,
+    ) -> Result<u64> {
+        ensure!(session.endpoint.node == peer.node);
+        ensure!(session.endpoint.boot == peer.boot && session.endpoint.process == peer.process);
+        ensure!(Some(session.endpoint.address) == address);
+        let connected = mono_ms();
+        session.stream.write_u8(9).await?;
+        session.stream.flush().await?;
+        let mut process = [0; 16];
+        session.stream.read_exact(&mut process).await?;
+        ensure!(process == peer.process.bytes());
+        Ok(connected)
     }
 
     async fn during<T>(&self, peer: Peer, exercise: impl Future<Output = Result<T>>) -> Result<T> {
@@ -1200,6 +1299,7 @@ struct AssignmentLatency {
 }
 
 pub(super) struct AssignmentLoad {
+    readers: Option<Arc<readers::Readers>>,
     domain: Arc<ExecutionDomain>,
     remote: Handle,
     catalog: FleetCatalog,
@@ -1302,7 +1402,12 @@ impl AssignmentLoad {
             targets,
             batch,
             shared,
+            readers,
         } = self;
+        ensure!(
+            readers.is_none(),
+            "independent readers require all-path accounting"
+        );
         let batch = *batch;
         // Bound in-flight work below the 32-dial limit per endpoint. Queueing
         // counts against the scheduled request's latency and the overall rate.

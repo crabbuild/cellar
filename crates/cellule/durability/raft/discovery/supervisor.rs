@@ -17,6 +17,32 @@ pub(super) const MAX_RENEWALS: usize = 3;
 const MAX_RESUME_REBASES: usize = 4;
 const MAX_BACKOFF_MS: u64 = 60_000;
 
+/// Count confirmed generation changes even if a concurrent suspension
+/// prevented the new listener from opening. A failed rebind costs no slot.
+#[derive(Default)]
+pub(super) struct Renewals(VecDeque<u64>);
+
+impl Renewals {
+    pub(super) fn not_before(&mut self, now: u64) -> u64 {
+        while self
+            .0
+            .front()
+            .is_some_and(|t| now.saturating_sub(*t) >= WINDOW_MS)
+        {
+            self.0.pop_front();
+        }
+        if self.0.len() >= MAX_RENEWALS {
+            self.0[0].saturating_add(WINDOW_MS)
+        } else {
+            0
+        }
+    }
+
+    pub(super) fn committed(&mut self, now: u64) {
+        self.0.push_back(now);
+    }
+}
+
 /// Loss of trust can retire every owner at once. Spread automatic writers
 /// by the number of advertised participants, including after a shared outage.
 /// This is local load shedding, never an extension of the trust deadline.
@@ -198,7 +224,7 @@ impl Service {
             .and_then(|rx| rx.lock().take());
         let mut control = self.monitor.control(self.options.observe_only);
         let mut staged = None;
-        let mut admitted = VecDeque::<u64>::new();
+        let mut admitted = Renewals::default();
         let mut suspended = None;
         'owner: loop {
             if *stop.borrow() {
@@ -208,22 +234,7 @@ impl Service {
             // Keep the baseline across offline rotations and interrupted
             // resumes. Capturing a scheduling hint must never block a stop
             // or make the targeted directory depend on gossip.
-            let resume_seeds = if self.listener.is_some() {
-                suspended.take()
-            } else {
-                suspended.get_or_insert_with(|| {
-                    seeds::ResumeSeeds::capture(
-                        &initial,
-                        self.local,
-                        &mut asyncrt::rng("raft-discovery-resume"),
-                    )
-                    .unwrap_or_else(|error| {
-                        tracing::warn!(%error, "no discovery sample for resume");
-                        seeds::ResumeSeeds::default()
-                    })
-                });
-                None
-            };
+            let resume_seeds = self.resume_seeds(&mut suspended, &initial);
             let host = initial
                 .node(self.local)
                 .ok_or_else(|| anyhow::anyhow!("missing local discovery node"))?;
@@ -235,48 +246,116 @@ impl Service {
                 .ok_or_else(|| anyhow::anyhow!("discovery generation exhausted"))?;
             // Both futures own all their sockets. Dropping the instance here
             // discards every pending handshake, timer and stale broadcast.
-            let not_before = if admitted.len() >= MAX_RENEWALS {
-                admitted[0].saturating_add(WINDOW_MS)
-            } else {
-                0
-            };
+            let not_before = admitted.not_before(asyncrt::mono_ms());
             let mut resume = None;
-            let (mut rotation, cause) = asyncrt::select! {
-                result = self.run(trust.clone(),stop.clone(),0,resume_seeds) => {
-                    match result {
-                        Ok(())=> return Ok(()),
-                        Err(error)=>{
-                            tracing::warn!(%error,"retiring Foca instance");
-                            (None,error.downcast_ref::<Renewal>().copied().unwrap_or(Renewal::ServiceFailure))
-                        },
-                    }
-                },
-                request = self.transport_change(&mut control) => {
-                    if request.mode == RaftDiscoveryMode::TargetedOnly {
-                        self.listener.take();
-                        self.monitor.policy(request.mode);
-                        self.monitor.phase("suspended");
-                        self.hints.lock().clear();
-                        let _ = request.reply.send(Ok(()));
-                        continue 'owner;
-                    }
-                    match self.rebind(&trust, not_before).await {
-                        Ok(listener) => resume = Some((request,listener)),
-                        Err(error) => {
-                            let _ = request.reply.send(Err(error));
+            let mut pending: Option<FleetTrustSnapshot> = None;
+            let mut committed = None;
+            let mut running = Box::pin(self.run(trust.clone(), stop.clone(), 0, resume_seeds));
+            let (mut rotation, cause) = loop {
+                let request = asyncrt::select! {
+                    result = &mut running => {
+                        drop(running);
+                        match result {
+                            Ok(()) => return Ok(()),
+                            Err(error) => {
+                                tracing::warn!(%error, "retiring Foca instance");
+                                let cause = error.downcast_ref::<Renewal>().copied()
+                                    .unwrap_or(Renewal::ServiceFailure);
+                                break (None, cause);
+                            },
+                        }
+                    },
+                    request = self.transport_change(&mut control) => {
+                        drop(running);
+                        if request.mode == RaftDiscoveryMode::TargetedOnly {
+                            self.listener.take();
+                            self.monitor.policy(request.mode);
+                            self.monitor.phase("suspended");
+                            self.hints.lock().clear();
+                            let _ = request.reply.send(Ok(()));
                             continue 'owner;
                         }
+                        match self.rebind(&trust, not_before).await {
+                            Ok(listener) => resume = Some((request, listener)),
+                            Err(error) => {
+                                let _ = request.reply.send(Err(error));
+                                continue 'owner;
+                            }
+                        }
+                        break (None, Renewal::Resume)
+                    },
+                    request = self.next_rotation(
+                        &mut rotations, &mut staged, &trust, host.server_name(), not_before,
+                    ) => request,
+                };
+                let cause = if staged.as_ref().is_some_and(|r| r.campaign.is_some()) {
+                    Renewal::Rollout
+                } else {
+                    Renewal::Rotation
+                };
+                if request.retirement.is_none() || self.listener.is_none() {
+                    drop(running);
+                    break (Some(request), cause);
+                }
+                // Park the exact running instance during the first retirement
+                // CAS. Two neighbors may both have valid traffic at preflight,
+                // but only one can win that revision. A verified losing
+                // writer can resume its existing instance to collect traffic
+                // from the winner without burning its final renewal slot.
+                let (checked, cut) = trust.borrow().clone();
+                let local = self.local;
+                let now = asyncrt::mono_ms();
+                validate(&cut)?;
+                anyhow::ensure!(
+                    cut.node(local).and_then(|host| cut.discovery_for(host))
+                        == Some((old, self.options.advertise)),
+                    "unexpected discovery generation"
+                );
+                if cut.disruption_held
+                    || !now.checked_sub(checked).is_some_and(|age| age < 5000)
+                    || request.needs_exchange(&cut, local, now)
+                {
+                    continue;
+                }
+                let outcome = {
+                    let mut attempt = Box::pin(reader.advance_discovery(
+                        &cut,
+                        request.options.advertise,
+                        &signer,
+                        || {
+                            *stop.borrow()
+                                || validate(&cut).is_err()
+                                || request.needs_exchange(&cut, local, asyncrt::mono_ms())
+                        },
+                        Duration::from_secs(5),
+                    ));
+                    asyncrt::select! {
+                        result = &mut attempt => {
+                            if result.is_err() && resume_progress(&mut trust, &cut, local).await {
+                                continue;
+                            }
+                            drop(running);
+                            result
+                        },
+                        suspend = self.transport_change(&mut control) => {
+                            // A stop takes effect immediately, but cannot
+                            // cancel an entered publication.
+                            drop(running);
+                            self.listener.take();
+                            self.monitor.policy(suspend.mode);
+                            self.monitor.phase("suspended");
+                            self.hints.lock().clear();
+                            let _ = suspend.reply.send(Ok(()));
+                            attempt.await
+                        },
                     }
-                    (None, Renewal::Resume)
-                },
-                request = self.next_rotation(&mut rotations,&mut staged,&trust,host.server_name(),not_before)=>{
-                    let cause = if staged.as_ref().is_some_and(|r| r.campaign.is_some()) {
-                        Renewal::Rollout
-                    } else {
-                        Renewal::Rotation
-                    };
-                    (Some(request),cause)
-                },
+                };
+                match outcome {
+                    Ok(revision) => committed = Some(revision),
+                    Err(error) => tracing::warn!(%error, "reconciling discovery retirement"),
+                }
+                pending = Some(cut);
+                break (Some(request), cause);
             };
             self.monitor.phase("renewing");
             self.hints.lock().clear();
@@ -297,22 +376,13 @@ impl Service {
             };
             let mut backoff = spread;
             let mut rebases = 0;
-            let mut pending = None;
-            let mut committed = None;
+            let mut uncertain_retirement = None;
             loop {
                 if *stop.borrow() {
                     return Ok(());
                 }
                 let now = asyncrt::mono_ms();
-                while admitted
-                    .front()
-                    .is_some_and(|t| now.saturating_sub(*t) >= WINDOW_MS)
-                {
-                    admitted.pop_front();
-                }
-                if admitted.len() >= MAX_RENEWALS {
-                    delay = delay.max(admitted[0].saturating_add(WINDOW_MS).saturating_sub(now));
-                }
+                delay = delay.max(admitted.not_before(now).saturating_sub(now));
                 if delay > 0 {
                     asyncrt::select! {
                         _ = stop.changed()=>return Ok(()),
@@ -381,15 +451,21 @@ impl Service {
                 // that an earlier CAS lost. A new generation instead requires
                 // reconciliation against the original journal request.
                 if current == old {
-                    // A local peer joined after preflight. Renew the current
-                    // dual bundle so the retired owner can exchange traffic
-                    // on a fresh generation. Keep the issuer request staged.
-                    // Never rewrite a possibly committed journal replay.
+                    let same_request = pending
+                        .as_ref()
+                        .is_some_and(|prior| prior.revision() == cut.revision());
+                    if !same_request {
+                        uncertain_retirement = None;
+                    }
+                    // A peer can join, rotate or lose its pin during backoff.
+                    // Renew under both roots to collect new traffic. If the
+                    // previous write is still ambiguous, either signed request
+                    // could win the same conditional head, never both.
                     if rotation
                         .as_ref()
-                        .is_some_and(|r| r.needs_exchange(&cut, self.local))
+                        .is_some_and(|r| r.needs_exchange(&cut, self.local, asyncrt::mono_ms()))
                     {
-                        rotation = None;
+                        uncertain_retirement = rotation.take().filter(|_| same_request);
                         ad = self.options.advertise;
                     }
                     if cut.revoked(ad.certificate) {
@@ -415,6 +491,16 @@ impl Service {
                         continue 'owner;
                     }
                     pending = Some(cut);
+                } else if current == generation
+                    && uncertain_retirement
+                        .as_ref()
+                        .is_some_and(|r| r.options.advertise == pin)
+                {
+                    // A lost response hid the original final step. Select its
+                    // exact request for journal verification, never infer a
+                    // successful install from the advertisement alone.
+                    rotation = uncertain_retirement.take();
+                    ad = pin;
                 }
                 let request = pending
                     .as_ref()
@@ -428,7 +514,15 @@ impl Service {
                         request,
                         ad,
                         &signer,
-                        || *stop.borrow() || validate(request).is_err(),
+                        || {
+                            *stop.borrow()
+                                || validate(request).is_err()
+                                // Also checked immediately before the head CAS.
+                                // A later generation only permits journal replay.
+                                || (current == old && rotation.as_ref().is_some_and(|r| {
+                                    r.needs_exchange(request, self.local, asyncrt::mono_ms())
+                                }))
+                        },
                         Duration::from_secs(5),
                     ),
                 )
@@ -470,7 +564,7 @@ impl Service {
             } else {
                 self.monitor.renewed(cause);
             }
-            admitted.push_back(asyncrt::mono_ms());
+            admitted.committed(asyncrt::mono_ms());
             if let Some(prepared) = rotation {
                 self.options = prepared.options;
                 if staged.as_ref().is_some_and(|r| r.options.advertise == ad) {

@@ -24,8 +24,70 @@ fn peer(n: u128) -> Peer {
     }
 }
 
-fn roster(size: u128) -> Roster {
+pub(super) fn roster(size: u128) -> Roster {
     (1..=size).map(peer).map(|p| (p.node, p)).collect()
+}
+
+#[test]
+fn late_resume_prefers_one_verified_wave_without_skipping_cold_ranks() {
+    use seeds::{ResumeSeeds, Seeds};
+    let mut peers = roster(143);
+    let local = *peers.values().next().unwrap();
+    let old = *peers.values().nth(1).unwrap();
+    let renewed = Peer {
+        generation: old.generation.checked_add(1).unwrap(),
+        ..old
+    };
+    let pending = || Some(ResumeSeeds::from_sample(vec![old]));
+    let mut sample = pending();
+    assert!(ResumeSeeds::poll(&mut sample, &peers, 600, 100, 0).is_empty());
+    let state = sample.as_mut().unwrap();
+    assert_eq!(state.cold_limit(), 3);
+    state.failed();
+    state.failed();
+    assert_eq!(state.cold_limit(), 3);
+    state.failed();
+    assert_eq!(state.cold_limit(), 1);
+    assert_eq!(state.cold_limit(), 3);
+    peers.insert(
+        old.node,
+        Peer {
+            epoch: old.epoch + 1,
+            ..renewed
+        },
+    );
+    assert!(ResumeSeeds::poll(&mut sample, &peers, 9000, 100, 0).is_empty());
+    peers.insert(old.node, renewed);
+    assert_eq!(
+        ResumeSeeds::poll(&mut sample, &peers, 30_099, 100, 0),
+        [renewed]
+    );
+    assert!(sample.is_none());
+    for (time, connected) in [(30_100, 0), (99, 0), (800, 1)] {
+        let mut sample = pending();
+        assert!(ResumeSeeds::poll(&mut sample, &peers, time, 100, connected).is_empty());
+        assert!(sample.is_none());
+    }
+    for size in [65, 143, 1000] {
+        let peers = roster(size);
+        let seeds = Seeds::new(&peers, local, std::iter::empty());
+        let mut state = pending().unwrap();
+        let mut seen = std::collections::BTreeSet::new();
+        let mut cursor = 17;
+        for _ in 1..size {
+            let targets = seeds.targets(&peers, &mut cursor);
+            seen.insert(targets[0].node);
+            for _ in 0..state.cold_limit() {
+                state.failed();
+            }
+        }
+        assert_eq!(seen.len(), peers.len() - 1);
+    }
+    let mut small = roster(64);
+    small.insert(old.node, renewed);
+    let mut sample = pending();
+    assert!(ResumeSeeds::poll(&mut sample, &small, 800, 100, 0).is_empty());
+    assert!(sample.is_none());
 }
 
 type Pending = parking_lot::Mutex<BTreeMap<NodeId, Hint>>;
@@ -260,6 +322,88 @@ fn down_identity_can_be_superseded_without_waiting_an_hour() {
         observer.iter_members().map(Member::id).collect::<Vec<_>>(),
         [&next]
     );
+}
+
+#[test]
+fn discovery_generation_budget_releases_only_expired_slots() {
+    let mut admitted = supervisor::Renewals::default();
+    for at in [10, 20, 30] {
+        assert_eq!(admitted.not_before(at), 0);
+        admitted.committed(at);
+    }
+    let end = 10 + supervisor::WINDOW_MS;
+    assert_eq!(admitted.not_before(end - 1), end);
+    assert_eq!(admitted.not_before(end), 0);
+    admitted.committed(end);
+    assert_eq!(admitted.not_before(end), end + 10);
+    assert_eq!(admitted.not_before(end + supervisor::WINDOW_MS), 0);
+}
+
+#[test]
+fn final_resume_feed_repairs_a_single_gap_without_contacting_the_missing_peer() {
+    use seeds::{FinalSamples, Seeds};
+    let roster = roster(65);
+    let missing = peer(65);
+    let mut rng = StdRng::seed_from_u64(313);
+    let mut view = Seeds::new(&roster, peer(1), (2..65).map(peer));
+    let mut ordinary = FinalSamples::new(false);
+    let mut samples = FinalSamples::new(true);
+    for now in [0, 2999, 5000, 10_000] {
+        assert!(ordinary.poll(now, &view, false, &mut rng).is_none());
+        assert!(samples.poll(now, &view, now >= 5000, &mut rng).is_none());
+    }
+    for now in [10_001, 13_000] {
+        assert!(samples.poll(now, &view, false, &mut rng).is_none());
+    }
+    let selected = samples.poll(15_001, &view, false, &mut rng).unwrap();
+    assert!(view.is_connected(selected));
+    let responder = roster[&selected];
+    let pending = Pending::default();
+    let mut early = instance(peer(1), &roster, &pending);
+    let mut connected = instance(responder, &roster, &pending);
+    let mut rt = AccumulatingRuntime::new();
+    early
+        .apply_many((2..65).map(peer).map(Member::alive), false, &mut rt)
+        .unwrap();
+    connected
+        .apply_many([Member::alive(missing)].into_iter(), false, &mut rt)
+        .unwrap();
+    early.announce(responder, &mut rt).unwrap();
+    let (dst, request) = rt.to_send().unwrap();
+    assert_eq!(dst, responder);
+    connected.handle_data(&request, &mut rt).unwrap();
+    let (dst, feed) = rt.to_send().unwrap();
+    assert_eq!(dst, peer(1));
+    early.handle_data(&feed, &mut rt).unwrap();
+    assert_eq!(early.num_members(), 64);
+    assert!(early.iter_members().any(|m| *m.id() == missing));
+    view.observe(&roster, missing, true);
+    assert!(samples.poll(15_002, &view, false, &mut rng).is_none());
+    view.observe(&roster, missing, false);
+    for now in [20_002, 25_002] {
+        assert!(samples.poll(now, &view, false, &mut rng).is_none());
+    }
+
+    // A second gap cancels the pending request. Closing it cannot
+    // replenish the three attempts on a permanently incomplete view.
+    let mut samples = FinalSamples::new(true);
+    for turn in 0..6 {
+        let now = turn * 15_000;
+        view.observe(&roster, peer(2), false);
+        assert!(samples.poll(now, &view, false, &mut rng).is_none());
+        view.observe(&roster, peer(2), true);
+        assert!(samples.poll(now + 5000, &view, false, &mut rng).is_none());
+        let target = samples.poll(now + 10_000, &view, false, &mut rng);
+        assert_eq!(target.is_some(), turn < 3);
+        if let Some(id) = target {
+            assert!(view.is_connected(id));
+        }
+    }
+    view.remove(peer(2).node);
+    let mut small = FinalSamples::new(true);
+    for now in [0, 5000] {
+        assert!(small.poll(now, &view, false, &mut rng).is_none());
+    }
 }
 
 #[test]
@@ -570,10 +714,10 @@ async fn live_roster(full: bool) -> anyhow::Result<()> {
         let owner = &owners[0];
         let retirement = rollout::Prepared {
             options: owner.options.clone(),
-            requires_singleton: true,
+            retirement: Some(rollout::ManagedTraffic::default()),
         };
-        assert!(!retirement.needs_exchange(&before, owner.local));
-        assert!(retirement.needs_exchange(&patched, owner.local));
+        assert!(!retirement.needs_exchange(&before, owner.local, 0));
+        assert!(retirement.needs_exchange(&patched, owner.local, 0));
         let (tx, mut rx) = watch::channel((10, before.clone()));
         assert!(service::current_exchange(
             &rx,
@@ -707,6 +851,47 @@ async fn live_roster(full: bool) -> anyhow::Result<()> {
         .advance_discovery(&trust, ad, &signer, || true, timeout)
         .await
         .is_err());
+    // A valid pair at entry can age out while the journal is prepared.
+    // The final guard must run before the actual conditional head write.
+    let evidence = Monitor::default();
+    let remote_host = trust.node(a.local).unwrap();
+    let remote_peer = Peer::from_host(remote_host, trust.discovery_for(remote_host).unwrap().0)?;
+    evidence.accepted(remote_peer, 5);
+    evidence.sent(remote_peer, 5);
+    let service = Peer {
+        service_only: true,
+        ..remote_peer
+    };
+    for n in 6..100 {
+        evidence.accepted(service, n);
+        evidence.sent(service, n);
+    }
+    let prepared = rollout::Prepared {
+        options: b.options.clone(),
+        retirement: Some(evidence.managed_traffic()),
+    };
+    evidence.phase("renewing");
+    assert!(!evidence.managed_traffic().exchanged(&trust, b.local, 100));
+    assert!(!prepared.needs_exchange(&trust, b.local, 30_005));
+    assert!(prepared.needs_exchange(&trust, b.local, 30_006));
+    assert!(prepared.needs_exchange(&trust, b.local, 4));
+    let checks = std::sync::atomic::AtomicU64::new(30_005);
+    assert!(matches!(
+        reader
+            .advance_discovery(
+                &trust,
+                ad,
+                &signer,
+                || {
+                    let now = checks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    prepared.needs_exchange(&trust, b.local, now)
+                },
+                timeout
+            )
+            .await,
+        Err(crate::raft::fleet_catalog::FleetCatalogError::Conflict)
+    ));
+    assert_eq!(checks.into_inner(), 30_007);
     assert_eq!(catalog.read(timeout).await?.revision(), trust.revision());
     let before_renewal = catalog.object_traffic();
     let revision = reader
@@ -741,6 +926,15 @@ async fn live_roster(full: bool) -> anyhow::Result<()> {
     ));
     let updated = reader.refresh(Some(&trust), timeout).await?;
     updated.check_successor(&trust)?;
+    // A new discovery generation on the very same boot invalidates the
+    // opposite observer's old proof, even before the deadline.
+    let prior_peer = Peer::from_host(&auth, trust.discovery_for(&auth).unwrap().0)?;
+    let observed = Monitor::default();
+    observed.accepted(prior_peer, 5);
+    observed.sent(prior_peer, 5);
+    let prior = observed.managed_traffic();
+    assert!(prior.exchanged(&trust, a.local, 6));
+    assert!(!prior.exchanged(&updated, a.local, 6));
     assert!(supervisor::resume_can_rebase(&trust, &updated, a.local));
     assert!(!supervisor::resume_can_rebase(&trust, &trust, a.local));
     assert!(!supervisor::resume_can_rebase(&trust, &updated, b.local));
@@ -859,10 +1053,14 @@ async fn live_roster(full: bool) -> anyhow::Result<()> {
     probe.phase("active");
     let at = clock.mono_ms()?;
     probe.accepted(target, at);
-    assert!(!probe.exchanged(&trust, at));
+    assert!(!probe.managed_traffic().exchanged(&trust, b.local, at));
     probe.sent(target, at);
-    assert!(probe.exchanged(&trust, at + 30_000));
-    assert!(!probe.exchanged(&trust, at + 30_001));
+    assert!(probe
+        .managed_traffic()
+        .exchanged(&trust, b.local, at + 30_000));
+    assert!(!probe
+        .managed_traffic()
+        .exchanged(&trust, b.local, at + 30_001));
     probe.backoff(Some("dial_timeout"));
     let page = probe.page(None, 1)?.unwrap();
     assert_eq!(page.backoff_reason.as_deref(), Some("dial_timeout"));
@@ -887,9 +1085,13 @@ async fn live_roster(full: bool) -> anyhow::Result<()> {
     assert_eq!(page.backoff_reason, None);
     assert_eq!((page.feed_requests, page.feed_replies), (2, 1));
     probe.feed_request(observation::Feed::Missing);
-    probe.failed(observation::Direction::OutboundMissing, false);
-    probe.missing_deferred();
+    probe.failed(
+        observation::Direction::Outbound(Some(observation::Feed::Missing)),
+        false,
+    );
+    probe.missing_deferred(false);
     let page = probe.page(None, 1)?.unwrap();
+    assert_eq!(page.missing_growth_deferred, Some(0));
     assert_eq!(
         (
             page.missing_requests,
@@ -899,6 +1101,19 @@ async fn live_roster(full: bool) -> anyhow::Result<()> {
         (1, 1, 1)
     );
     assert_eq!((page.feed_requests, page.renewal_samples), (3, 1));
+    probe.missing_deferred(true);
+    let next = probe.page(None, 1)?.unwrap();
+    assert_eq!(
+        (next.missing_deferred, next.missing_growth_deferred),
+        (2, Some(1))
+    );
+    let mut earlier = serde_json::to_value(&next)?;
+    earlier
+        .as_object_mut()
+        .unwrap()
+        .remove("missing_growth_deferred");
+    let earlier: RaftDiscoveryPage = serde_json::from_value(earlier)?;
+    assert_eq!(earlier.missing_growth_deferred, None);
     assert_eq!(
         (
             page.failed_connections,
@@ -1224,7 +1439,7 @@ fn missing_peer_retries_bound_failed_rounds_without_starving_healing() {
     retry.joined(14_000, 502);
     assert_eq!(retry.round(15_000, 1000, 502), Round::Missing);
     retry.joined(15_000, 503);
-    assert_eq!(retry.round(15_001, 1000, 503), Round::Defer);
+    assert_eq!(retry.round(15_001, 1000, 503), Round::Growing);
     assert_eq!(retry.round(15_001, 1000, 502), Round::Missing);
     assert_eq!(retry.round(15_001, 1000, 990), Round::Missing);
     retry.joined(19_999, 503);
@@ -1241,10 +1456,10 @@ fn missing_peer_retries_bound_failed_rounds_without_starving_healing() {
         assert_eq!(retry.round(0, 1000, 700), Round::Missing);
         retry.failed(1, 700, &mut rng);
         // A changed missing population must not let everyone try again.
-        assert_eq!(retry.round(12_000, 999, 700), Round::Defer);
+        assert_eq!(retry.round(12_000, 999, 700), Round::Backoff);
         assert_eq!(retry.round(15_001, 999, 700), Round::Missing);
         retry.failed(15_002, 700, &mut rng);
-        assert_eq!(retry.round(39_001, 999, 997), Round::Defer);
+        assert_eq!(retry.round(39_001, 999, 997), Round::Backoff);
         assert_eq!(retry.round(45_002, 999, 997), Round::Missing);
         retry.failed(45_003, 997, &mut rng);
         assert_eq!(retry.round(45_004, total, active), Round::Ordinary);
@@ -1273,6 +1488,98 @@ fn missing_peer_retries_bound_failed_rounds_without_starving_healing() {
         assert_eq!(retry.round(180_000, total, total / 2), Round::Missing);
         retry.failed(180_000, total / 2, &mut rng);
         assert_eq!(retry.round(195_000, total, total / 2), Round::Missing);
+    }
+}
+
+#[test]
+fn staged_resume_yields_to_progress_but_cannot_starve_a_missing_peer() {
+    use seeds::{MissingRetry, Round};
+    let mut rng = StdRng::seed_from_u64(123);
+    let mut retry = MissingRetry::new(true);
+    // A cold owner still runs its complete ordinary seed walk.
+    assert_eq!(retry.round(1, 143, 0), Round::Ordinary);
+    retry.joined(2, 2);
+    assert_eq!(retry.round(3, 143, 2), Round::Missing);
+    retry.joined(4, 3);
+    assert_eq!(retry.round(5, 143, 3), Round::Growing);
+    // Falling below the high water mark, nearing convergence or ten
+    // seconds with no new high makes the same turn eligible immediately.
+    retry.joined(1000, 6);
+    assert_eq!(retry.round(1001, 143, 5), Round::Missing);
+    let mut tail = MissingRetry::new(true);
+    tail.joined(1000, 61);
+    assert_eq!(tail.round(1002, 65, 61), Round::Missing);
+    retry.joined(10_900, 6);
+    assert_eq!(retry.round(10_999, 143, 6), Round::Growing);
+    assert_eq!(retry.round(11_000, 143, 6), Round::Missing);
+    retry.joined(29_999, 7);
+    assert_eq!(retry.round(30_004, 143, 7), Round::Growing);
+    assert_eq!(retry.round(30_005, 143, 7), Round::Missing);
+
+    // A real failure charges ordinary backoff. Subsequent growth can
+    // delay a probe by at most 30s beyond that original retry deadline.
+    retry.failed(30_005, 7, &mut rng);
+    retry.joined(44_000, 10);
+    assert_eq!(retry.round(45_005, 143, 10), Round::Growing);
+    retry.joined(75_004, 11);
+    assert_eq!(retry.round(75_005, 143, 11), Round::Missing);
+    retry.failed(75_005, 11, &mut rng);
+    retry.joined(130_000, 18);
+    assert_eq!(retry.round(135_005, 143, 18), Round::Missing);
+    for boundary in [(64, 2), (143, 0), (143, 142)] {
+        let mut resumed = MissingRetry::new(true);
+        resumed.joined(1, 3);
+        assert_eq!(resumed.round(2, boundary.0, boundary.1), Round::Ordinary);
+        resumed.joined(3, 4);
+        assert_eq!(resumed.round(4, 143, 4), Round::Missing);
+    }
+    retry.reset();
+    retry.joined(135_006, 21);
+    assert_eq!(retry.round(135_007, 143, 21), Round::Missing);
+}
+
+#[test]
+fn resumed_partitions_save_dials_only_while_distinct_peers_return() {
+    use seeds::{MissingRetry, Round};
+    // Replay an identical three-second announcement clock. One partition
+    // sees a returning listener every four seconds. Then growth stops.
+    for total in [143, 256, 512, 1000] {
+        let run = |resuming, growing| {
+            let mut rng = StdRng::seed_from_u64(74);
+            let mut retry = MissingRetry::new(resuming);
+            let mut turn = 0;
+            let mut attempts = Vec::new();
+            for now in (0..=360_000).step_by(1000) {
+                let connected = 1 + if growing {
+                    now.min(180_000) as usize / 4000
+                } else {
+                    0
+                };
+                retry.joined(now, connected);
+                if now % 3000 == 0
+                    && !service::sample_connected(total, connected, &mut turn)
+                    && retry.round(now, total, connected) == Round::Missing
+                {
+                    attempts.push(now);
+                    retry.failed(now, connected, &mut rng);
+                }
+            }
+            attempts
+        };
+        assert_eq!(run(true, false), run(false, false));
+        let normal = run(false, true);
+        let resumed = run(true, true);
+        let during_growth = |calls: &[u64]| calls.iter().filter(|&&now| now < 180_000).count();
+        assert!(during_growth(&resumed) < during_growth(&normal));
+        assert!(resumed[0] <= 9000 + 30_000 + 12_000);
+        assert!(resumed.windows(2).all(|w| w[1] - w[0] <= 60_000 + 12_000));
+        let stable: Vec<_> = resumed
+            .iter()
+            .copied()
+            .filter(|&now| now > 210_000)
+            .collect();
+        assert!(stable.len() >= 4);
+        assert!(stable.windows(2).all(|w| w[1] - w[0] <= 30_000 + 12_000));
     }
 }
 
@@ -1392,9 +1699,9 @@ fn transport_counters_distinguish_local_deadlines_from_remote_failures() {
     let m = Monitor::default();
     m.failed(Direction::Inbound, false);
     m.failed(Direction::Inbound, true);
-    m.failed(Direction::Outbound, false);
-    m.failed(Direction::Outbound, true);
-    m.failed(Direction::Outbound, true);
+    m.failed(Direction::Outbound(None), false);
+    m.failed(Direction::Outbound(None), true);
+    m.failed(Direction::Outbound(None), true);
     let f = m.failures();
     assert_eq!(
         (
@@ -1589,6 +1896,49 @@ async fn thousand_boot_catalog_rollout_verifies_all_generations() -> anyhow::Res
             trust = refreshed;
         }
         assert_eq!(trust.rollout.as_ref().unwrap().floor, stage);
+        let clock = domain.services().domain_token().unwrap();
+        let now = clock.mono_ms()?;
+        let (tx, view) = tokio::sync::watch::channel((now, trust.clone()));
+        let monitor = Monitor::default();
+        monitor.attach(peer(1).node, clock, view);
+        monitor.phase("active");
+        let directions = || -> anyhow::Result<_> {
+            let page = monitor.page(None, 1)?.unwrap();
+            let status = page.rollout.as_ref().unwrap();
+            Ok((
+                status.managed_inbound_recent,
+                status.managed_outbound_recent,
+            ))
+        };
+        if stage == TrustStage::Reissued {
+            let host = trust.node(peer(2).node).unwrap();
+            let managed = Peer::from_host(host, trust.discovery_for(host).unwrap().0)?;
+            let service = Peer {
+                service_only: true,
+                ..managed
+            };
+            monitor.accepted(service, now);
+            monitor.sent(service, now);
+            assert_eq!(directions()?, (Some(false), Some(false)));
+            monitor.accepted(managed, now);
+            assert_eq!(directions()?, (Some(true), Some(false)));
+            assert!(monitor
+                .page(None, 1)?
+                .unwrap()
+                .recommendation()
+                .contains("outbound"));
+            monitor.sent(managed, now);
+            assert_eq!(directions()?, (Some(true), Some(true)));
+            monitor.phase("renewing");
+            assert_eq!(directions()?, (None, None));
+            monitor.phase("active");
+            assert_eq!(directions()?, (Some(false), Some(false)));
+        } else {
+            assert_eq!(directions()?, (None, None));
+        }
+        drop(tx);
+        assert!(!monitor.page(None, 1)?.unwrap().fresh);
+        assert_eq!(directions()?, (None, None));
         let cold = hosts[999].0.trust_snapshot(timeout).await?;
         cold.check_successor(&trust)?;
         assert_eq!(cold.participants().count(), 1000);

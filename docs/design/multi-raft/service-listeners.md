@@ -124,9 +124,8 @@ Replace both leaves on every new boot.
 - Revocation, supersession or listener failure can cancel active work
   immediately. Keep the normal durability and ambiguous-outcome checks.
 
-Give the calling application a scoped `cellule::sdk::FleetServiceResolver`.
-Configure the same nonzero protocol number on both sides. The host creates
-one resolver per dependency. Its clones share the dial limit.
+Give callers one scoped `cellule::sdk::FleetServiceResolver` per dependency. Clones share the dial limit.
+Configure the same nonzero protocol number on both sides.
 
 ```rust
 let inventory = FleetServiceResolver::new(
@@ -139,7 +138,7 @@ The [client](../../../crates/cellule/durability/raft/discovery/application/clien
 reads the exact node, verifies the application TLS leaf and checks the
 challenge, scope, node, boot, process, capability and protocol on that
 connection. Both sides recheck authority before dispatch. A gossip generation
-change alone preserves an assignment. The client needs no gossip listener.
+change alone preserves an assignment. The server checks the caller leaf against the same authority cut.
 
 | Boundary | Behavior |
 | --- | --- |
@@ -159,12 +158,14 @@ After one yield, singletons collect for 1 ms in the [shard queue](../../../crate
 Use [generated Rust service RPC](../../../tools/cellule-rpc-codegen/README.md#call-a-named-service-from-rust) or reserve a [named instance](../../../crates/cellule/durability/raft/discovery/application/names.rs) with the digest from `FleetServiceName::new` over namespace, service, protocol and capability.
 Labels accept 1–63 lowercase letters, digits or interior hyphens. Publication updates the name index atomically.
 
-`watch().refresh(timeout)` snapshots up to 1,024 boot IDs. Readiness changes independently.
-`connect(timeout)` pages larger names, rotating through up to eight verified candidates under one deadline.
-Only absence or explicit unreadiness permits another attempt. Fresh Foca hints can rank backups in the embedded SDK.
+- `watch().refresh(timeout)` snapshots up to 1,024 boot IDs. Readiness changes independently.
+- Named `connect(timeout)` supports larger names and refuses a full dial budget immediately.
+- `connect_queued(timeout)` waits within the same deadline before checking credentials. Clones share up to `max_dials` additional waiting slots. `queued_dials()` counts all waits, including cancellations and timeouts.
 
-For other application protocols, `catalog.resolve_service(node, timeout)`
-returns metadata for one revision. Authenticate the application and readiness separately. Treat `owner.next_refresh()` as a hint.
+In `Configured` and `Granted`, verify the page against the pre-dial index. An existing grant can advance pages under the same index. Refresh a changed index before TLS.
+Try up to eight candidates under one deadline. Only absence or explicit unreadiness permits another attempt. Foca hints rank backups.
+
+For other application protocols, `catalog.resolve_service(node, timeout)` returns metadata for one revision. Authenticate the application and readiness separately. Treat `owner.next_refresh()` as a hint.
 
 ## Check availability after a crash
 
@@ -214,18 +215,18 @@ Require exact read-back after a lost response. A missed deadline stops the liste
 | Unconfirmed withdrawal or crash without a local journal | Read the current binding. Retry withdrawal only for your boot. A revoked binding can still be withdrawn by its known boot ID |
 | Restart, changed address or new certificate | Set `replaces` to the current boot ID. Publish under a fresh request with a new leaf. The old listener stops on its next verified refresh |
 | Defunct owner or stale trust | Check `service_discovery_renewal_scheduled` for the cause and initial delay. Verify binding and credentials. Let the listener rejoin. Replace it if it exits |
-| Compromised credential | Revoke the affected application or gossip fingerprint. Replace or withdraw the binding by its known boot ID |
+| Compromised credential | Revoke the caller, server or gossip leaf with `revoke_discovery_certificate`. Replace affected callers and replace or withdraw affected server boots |
 | Change trust anchors | Drain services or use `begin_mixed_discovery_rollout`. Replace exact boots with fresh leaves at each barrier. Use both roots with old then new issuer, then the new root alone |
 | Retire or promote | Call `withdraw_discovery_service` for the exact current boot. Then cancel the reservation or register it as a managed host |
 
 `run_supervised` reports `FleetServiceBoot` on a dedicated watch, initially `None`. Clone before awaiting.
 Check its fresh page. In-process replacements inherit the mode. Retired handles cannot control successors.
-`TargetedOnly` keeps trust checks and direct service. Resume requires a bind and a new committed generation.
+`TargetedOnly` keeps trust checks and direct service. A rate-limited resume leaves gossip suspended.
 
 The [listener](../../../crates/cellule/durability/raft/discovery/listener.rs) retains its port after a defunct event.
 It drops pending traffic, waits for disruption holds and staggers retries. Only its verified boot can advance
-its generation, at most three times per ten minutes. It checks the committed successor before exchanging messages.
-Rejection stops the listener. Failed reads cannot extend trust. Certificate claims survive withdrawal and cancellation.
+its generation. Automatic renewals and manual resumes share [three changes per ten minutes](discovery-operations.md#bound-rejoin-storms).
+Resume requires a bind and a verified committed successor. Failed reads cannot extend trust. Certificate claims survive withdrawal and cancellation.
 
 ## Size and inspect
 

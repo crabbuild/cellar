@@ -146,6 +146,12 @@ unary call gets a new verified connection. The default timeout is three seconds.
 Use `reserve_with_timeout` to set a deadline from one millisecond to one minute.
 Calls share a per-dependency limit and fail fast on overload.
 
+Reuse the client across requests. A warm name page can save a separate
+catalog lookup. The exact pre-dial check still verifies the name index,
+boot and availability. New or withdrawn instances invalidate the page.
+See the [independent reader tests](../../crates/cellule/tests/support/raft_named_load.rs)
+for exact, named and generated calls through scale changes.
+
 Set `CelluleBuilder::routing` with [ServiceRouting](../../crates/cellule/discovery/routing.rs).
 - `prefer_zone` takes Fleet names or lowercase hex catalog node IDs. Selection
   favors the least busy local publication in a bounded sample, rotating ties.
@@ -158,6 +164,8 @@ Set `CelluleBuilder::routing` with [ServiceRouting](../../crates/cellule/discove
 Once dispatch may have begun, a missing response leaves the outcome unknown. Reconcile
 by business request ID before resubmission. The handler owns authorization,
 idempotency and transaction boundaries.
+
+### Renew grants and publish managed instances
 
 Fleet renews before the absolute grant expiry and retries issuer failures with
 jitter. Configure a grant lifetime of one second to one day within the leaf
@@ -180,6 +188,30 @@ shares one enrollment, boot, TLS listener and heartbeat across up to
   Count must be a power of two through 8,192. `refresh_delta` returns only
   replacements, additions and removals since the last successful read.
   Snapshots are advisory. A failed refresh leaves the cursor intact.
+
+### Rotate a caller certificate
+
+Keep one `sdk::FleetServiceCredentialSource` per fleet and dependency at the
+issuer. Pass it to `.rotating_dependency::<InventoryService>("inventory", &source)`
+when building orders. Existing clients and watches follow the same source.
+
+```rust
+let name = Service::<InventoryService>::name("commerce", "inventory")?;
+let source = FleetServiceCredentialSource::new(&catalog, name, initial)?;
+// Capture the generation before starting each asynchronous renewal.
+let generation = source.generation();
+let replacement = issuer.issue_inventory_caller().await?;
+source.publish(generation, Some(replacement))?;
+```
+
+A stale publication fails. Publishing `None` suspends new assignments.
+Dropping the source closes them permanently. A change during dial cancels
+the assignment before dispatch. Already admitted calls and returned streams
+retain their original identity. See the [rotation test](../../crates/cellule/tests/support/raft_caller_rotation.rs).
+
+For a compromised key, also call `FleetCatalog::revoke_discovery_certificate`
+with the SHA-256 digest of the caller leaf DER. All listeners check the fleet
+denials when admitting a connection, including callers outside this process.
 
 ### Coordinate service shutdown
 

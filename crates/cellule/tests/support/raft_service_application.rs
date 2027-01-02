@@ -17,6 +17,9 @@ use std::{
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+#[path = "raft_service_relay.rs"]
+mod relay;
+
 pub(super) fn credentials(ca: &CertifiedIssuer<'_, KeyPair>) -> Result<FleetServiceCredentials> {
     let key = KeyPair::generate()?;
     let leaf = CertificateParams::new(vec!["localhost".into()])?.signed_by(&key, ca)?;
@@ -277,7 +280,7 @@ async fn drain_timeout_cancels_work_and_retires_only_the_service() -> Result<()>
     Ok(())
 }
 
-async fn enter(f: &Fixture, gate: &fault::RegistryGate) -> Result<()> {
+pub(super) async fn enter(f: &Fixture, gate: &fault::RegistryGate) -> Result<()> {
     f.domain
         .run(asyncrt::timeout(TIMEOUT, gate.entered.notified()))
         .await??;
@@ -400,7 +403,7 @@ async fn deliver(f: &Fixture) -> object_store::Result<object_store::PutResult> {
     f.store.put_opts(&path, payload, options).await
 }
 
-async fn batch_writer(f: &Fixture) -> Result<FleetCatalog> {
+pub(super) async fn batch_writer(f: &Fixture) -> Result<FleetCatalog> {
     Ok(f.domain
         .run(async {
             f.catalog
@@ -1555,12 +1558,12 @@ async fn rustfs_bounded_grants_reject_a_dial_across_independent_revocation() -> 
     ensure!(dial.await?.is_err());
     ensure!(live.resolver.connect(TIMEOUT).await.is_err());
     ensure!(live.calls.load(Ordering::Acquire) == 2);
-    ensure!(live
-        .task
-        .await?
-        .unwrap_err()
-        .to_string()
-        .contains("superseded or revoked"));
+    let error = live.task.await?.unwrap_err();
+    ensure!(
+        error.to_string().contains("superseded or revoked"),
+        "unexpected listener exit after revocation: {error:#}"
+    );
+    ensure!(admin.resolve_service(node, TIMEOUT).await?.is_none());
     f.close().await;
     Ok(())
 }

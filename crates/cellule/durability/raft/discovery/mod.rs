@@ -3,6 +3,7 @@
 //! Managed Foca adapter. The caller supplies a single verified roster per
 //! cluster, fleet and catalog. No transport or voting authority is exposed.
 mod application;
+pub(crate) use application::CallerCredentials;
 
 /// Only the public ingress gate crosses the boundary from an embedded node.
 /// Keep the node's actor and storage graph out of discovery handles.
@@ -19,8 +20,9 @@ pub use crate::discovery::bundle::RaftFocaTrustChange;
 use crate::discovery::{codec, exchange, hints, DiscoveryRng};
 use crate::discovery::{runtime as service, seeds, tls, Peer, Roster};
 pub use application::{
-    FleetNamedService, FleetServiceApplication, FleetServiceConnection, FleetServiceCredentials,
-    FleetServiceDialError, FleetServiceInstances, FleetServiceName, FleetServiceResolver,
+    FleetNamedService, FleetServiceApplication, FleetServiceConnection,
+    FleetServiceCredentialSource, FleetServiceCredentials, FleetServiceDialError,
+    FleetServiceInstances, FleetServiceName, FleetServiceRelayTraffic, FleetServiceResolver,
     FleetServiceWatch,
 };
 mod enrollment;
@@ -37,7 +39,7 @@ mod listener;
 mod mode;
 pub use listener::FleetDiscoveryListener;
 mod observation;
-pub(crate) use observation::Monitor;
+pub(crate) use observation::{current_trust, Monitor};
 pub use observation::{
     RaftDiscoveryConnectionFailures, RaftDiscoveryMember, RaftDiscoveryMode, RaftDiscoveryPage,
     RaftDiscoveryRollout,

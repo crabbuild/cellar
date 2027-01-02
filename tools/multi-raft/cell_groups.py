@@ -26,6 +26,7 @@ from routing_endpoint_evidence import endpoint_observations
 from routing_advice_evidence import advice_observations
 from archive_owner_evidence import CASE as ARCHIVE_OWNER_CASE, observations as archive_owner_observations
 from read_cohort_evidence import CASE as READ_COHORT_CASE, observations as read_cohort_observations
+import named_service_evidence
 
 ROOT = Path(__file__).resolve().parents[2]
 TARGET = "native_cell_groups_archive_controller"
@@ -1335,14 +1336,18 @@ SUITES = {
     "foca-availability": (
         "native_raft_fleet_catalog",
         ("service_registration::sdk::rustfs_generated_client_follows_live_scale_out_and_withdrawal",
+         "service_registration::sdk::rotation::rustfs_caller_rotation_and_revocation_preserve_admitted_work",
+         "service_registration::sdk::named::rustfs_named_calls_verify_each_route_under_concurrent_selection",
+         named_service_evidence.RUSTFS_CASE,
          "service_registration::application::rustfs_lost_heartbeat_reply_recovers_without_a_catalog_revision",
          "service_registration::application::rustfs_crashed_service_expires_and_a_late_commit_cannot_revive_it",
          "service_registration::application::rustfs_replacement_rejects_the_interrupted_process_heartbeat",
          "service_registration::application::rustfs_heartbeat_cutover_and_rollback_fence_delayed_writers",
          "service_registration::application::rustfs_bounded_grants_reject_a_dial_across_independent_revocation",
+         "service_registration::application::relay::rustfs_service_relay_confirms_signed_boot_and_rejects_revoked_reader",
          "service_registration::application::rustfs_heartbeat_renews_through_two_unavailable_writers",
          "service_registration::application::rustfs_foreground_heartbeat_handoff_checks_remote_epoch_and_offline_rollback"),
-        "verified named RPC across scale changes and versioned heartbeats with reply loss, delayed commit, boot replacement and format rollback",
+        "verified named RPC across scaling, caller rotation and revocation, plus versioned heartbeats with reply loss, delayed commit, boot replacement and format rollback",
         "One loopback RustFS store and local TLS. Process cancellation retains the exact conditional request. "
         "Clock synchronization and commit timestamps require provider-specific qualification.",
     ),
@@ -1784,6 +1789,8 @@ def main():
         "keep_going": args.keep_going, "passed_cases": [], "failed_cases": [],
         "limitations": (("Lease-authorized Fleet with RustFS in one local VM. "
                          if args.suite == "foca-fleet" else
+                         "Service listeners and two independent caller catalogs. Read counts cover foreground client attempts only. "
+                         if args.suite == "foca-availability" else
                          "Payload data protocol with RustFS in one local VM; no Raft voters or image fixtures. "
                          if args.suite == "immutable-payloads" else
                          "Host-native three-voter TLS fixture, both image forms, with RustFS in one local VM. ")
@@ -1889,6 +1896,7 @@ def main():
                               "rustfs_queue_four_in_flight_preserves_acknowledged_messages")):
                 argv.append("--nocapture")
             elif number and (docker_suite or args.suite == KV_PAYLOAD_SUITE
+                             or args.suite == "foca-availability"
                              or args.suite in ROUTING_SUITES or args.suite in ADAPTER_PACKAGES
                              or selection in (ARCHIVE_FAIRNESS_CASE, ARCHIVE_OWNER_CASE, *NAMED_BINDING_CASES)
                              or args.suite in ("controller-provider", "provider-journals", "binding-capacity", "binding-ack-recovery", "binding-settlement-output-loss", "binding-settlement", "binding-settlement-diagnostic", "live-binding-recovery", "ordinary-kv-bindings", "ordinary-alarms", "ordinary-workflows", "workflow-lifecycle", "workflow-deletion", "queue-transfer-identity", "ordinary-event-stream", "ordinary-filesystem", "filesystem-conformance", "ordinary-blob", "ordinary-cache", "external-payload-recovery", "filesystem-disaster", "auxiliary-streams", "shared-websockets", "shared-worker-loader", "shared-tcp-sockets")):
@@ -2010,6 +2018,23 @@ def main():
                           flush=True)
                     continue
                 record.setdefault("kv_payload_profiles", {})[selection] = profiles
+            if number and selection == named_service_evidence.RUSTFS_CASE:
+                try:
+                    report = named_service_evidence.observations(output)
+                except ValueError as error:
+                    record["failed_cases"].append(selection)
+                    record.setdefault("evidence_failures", []).append({"case": selection, "reason": str(error)})
+                    save()
+                    if not args.keep_going:
+                        raise
+                    print(f"FAIL {selection}: incomplete service windows", flush=True)
+                    continue
+                ledger = out / f"{number:02}-service-windows.json"
+                ledger.write_text(json.dumps(report, indent=2) + "\n")
+                record["service_windows"] = {
+                    "case": selection, "path": ledger.name, "sha256": sha(ledger),
+                    "records": len(report["windows"]), "summary": report["summary"],
+                }
             if number and selection == ARCHIVE_OWNER_CASE:
                 rows = archive_owner_observations(output, selection)
                 ledger = out / f"{number:02}-physical-owner-evidence.json"
@@ -2062,7 +2087,7 @@ def main():
                       "rustfs_cases": (sum(case.startswith("rustfs_") for case in cases)
                                        if args.suite == "native-docker" else len(cases)),
                       "image_modes_per_case": (None if args.suite == "native-docker" else
-                                               0 if args.suite in ("immutable-payloads", "foca-fleet") else
+                                               0 if args.suite in ("immutable-payloads", "foca-fleet", "foca-availability") else
                                                1 if args.suite in (
                                                    "binding-capacity", "binding-settlement-diagnostic",
                                                    "managed-shutdown-retirement", "python-dependent-typed-rpc",

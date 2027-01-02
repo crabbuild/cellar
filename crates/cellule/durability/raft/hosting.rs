@@ -67,9 +67,9 @@ pub use crate::raft::discovery::{
     FleetDiscoveryListener, FleetHeartbeatCredentials, FleetHeartbeatHandoff, FleetHeartbeatRoute,
     FleetNamedService, FleetServiceApplication, FleetServiceBoot, FleetServiceConnection,
     FleetServiceCredentials, FleetServiceDialError, FleetServiceEnrollment, FleetServiceInstances,
-    FleetServiceIssue, FleetServiceMaterial, FleetServiceName, FleetServiceResolver,
-    FleetServiceWatch, RaftDiscoveryConnectionFailures, RaftDiscoveryMember, RaftDiscoveryMode,
-    RaftDiscoveryPage, RaftDiscoveryRollout,
+    FleetServiceIssue, FleetServiceMaterial, FleetServiceName, FleetServiceRelayTraffic,
+    FleetServiceResolver, FleetServiceWatch, RaftDiscoveryConnectionFailures, RaftDiscoveryMember,
+    RaftDiscoveryMode, RaftDiscoveryPage, RaftDiscoveryRollout,
 };
 pub use crate::raft::fleet_catalog::{
     fleet_capacity_profile_digest, FleetAbortedMovementCompletion, FleetAutomaticRecoveryOptions,

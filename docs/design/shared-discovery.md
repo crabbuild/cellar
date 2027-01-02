@@ -101,9 +101,9 @@ supports one assignment over separate application TLS. The
 [client](../../crates/cellule/durability/raft/discovery/application/client.rs)
 checks status before and after the challenge. The
 [server](../../crates/cellule/durability/raft/discovery/application/server.rs)
-checks independently before dispatch. Preserve all three checks.
+checks the endpoint and authenticated caller against one authority cut before dispatch.
 [Named resolution](../../crates/cellule/durability/raft/discovery/application/names.rs)
-shares concurrent checks per instance and credential. Connections are single use.
+shares checks per instance and [caller generation](../../tools/cellule-rpc-codegen/README.md#rotate-a-caller-certificate). Connections are single use.
 
 For [ordinary Fleet](../../crates/cellule/fleet/peer/lease.rs), direct
 lease refresh requires a fresh response signed by the previously observed
@@ -151,7 +151,7 @@ The single-process [mixed benchmark](../../tools/multi-raft/full_fleet.py) runs 
 Qualify [1,000 storage hosts](multi-raft/fleet-scale.md#scope-and-sizing) separately. Check idle and loaded reads with
 `--idle-reads-under 100 --assignment-reads-per-thousand-under 50`. Use `--production-archive` for the default 10-second interval instead of 100 ms.
 
-[Granted reads](discovery-contracts.md) share one catalog family and execution domain. Budget refreshes per independent reader domain.
+[Granted reads](discovery-contracts.md) share one catalog family and execution domain. At continuous demand, 100 readers refreshing pin, head and gate every 1.75 seconds cost about 171 GETs/s before page or heartbeat reads. Compare [`--reader-domains 100`](../../tools/multi-raft/full_fleet.py) with and without a [trusted service read relay](multi-raft/service-read-relay.md).
 
 | Source of S3 requests | Nominal requests per second before retries | What can change |
 | --- | ---: | --- |

@@ -83,7 +83,7 @@ Restart preserves voter identity. Delayed messages cannot restore old endpoints.
 2. Resolve retained peers, learners and both voter sets during joint consensus.
    [Cold voters](../../../crates/cellule/application/consensus/group_client/startup.rs) request missing birth endpoints
    together under the startup deadline and recheck authority before attachment. They never wait for SWIM.
-3. Spread up to three contacts from a random offset. On [resume](discovery-operations.md#bound-rejoin-storms), prefer renewed peers once.
+3. Spread up to three contacts from a random offset. On [resume](discovery-operations.md#bound-rejoin-storms), prefer renewed peers once during the first 30 seconds.
    Advance one roster position per cold retry. Above 64 owners in a partition,
    wait 2.1–3.1 seconds between attempts. Signed changes preserve the minimum.
 4. Above 64 owners, when 10% of the partition or 64 peers are missing,

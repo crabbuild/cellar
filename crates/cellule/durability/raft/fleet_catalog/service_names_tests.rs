@@ -98,19 +98,22 @@ async fn bounded_selection_rotates_large_names_and_forgets_replaced_boots() -> a
     domain
         .run(async {
             let mut root = None;
-            let mut full_page = None;
+            let mut sizes = Vec::new();
             for ordinal in 1u128..=3000 {
                 let id = ordinal.to_be_bytes();
                 root = catalog
                     .inner
                     .update(root, &hex::encode(id), Some(id.to_vec()), 0)
                     .await?;
-                if ordinal == PAGE as u128 {
-                    full_page = root;
+                if matches!(
+                    ordinal,
+                    63 | 64 | 65 | 127 | 128 | 129 | 1023 | 1024 | 1025 | 3000
+                ) {
+                    sizes.push((ordinal as usize, root.unwrap()));
                 }
             }
             let mut cursor = ServiceSelection::default();
-            for (size, hash) in [(PAGE, full_page.unwrap()), (3000, root.unwrap())] {
+            for (size, hash) in sizes {
                 // The immutable index orders keys by hash, not numeric node ID.
                 let reference = catalog
                     .inner
@@ -121,10 +124,92 @@ async fn bounded_selection_rotates_large_names_and_forgets_replaced_boots() -> a
                     .map(candidate)
                     .collect::<Result<Vec<_>>>()?;
                 assert_eq!(reference.len(), size);
+                // The remote reader sends a page once. Each caller must
+                // preserve its own first choice and seven backups at wrap.
+                let mut remote = ServiceSelection::default();
+                let mut local = ServiceSelection::default();
+                for ordinal in 0..size {
+                    let first = remote.select(&catalog, hash, size as u32).await?;
+                    let choices = match local.next_choices() {
+                        Some(current) => current,
+                        None => {
+                            let page = service_relay::Page {
+                                revision: 1,
+                                index: [1; 32],
+                                root: hash,
+                                members: remote
+                                    .page
+                                    .iter()
+                                    .map(|(n, b)| (n.bytes(), b.bytes()))
+                                    .collect(),
+                                remaining: remote.remaining + 1,
+                                complete: remote.complete,
+                            };
+                            local.install_relay_page(page, 1, 1)?.1
+                        }
+                    };
+                    assert_eq!(
+                        choices, first,
+                        "relay cursor at ordinal {ordinal} of {size}"
+                    );
+                }
+                // A standalone seek key need not be an enrolled node. Every
+                // first choice must still belong to the verified index.
+                let mut external = ServiceSelection {
+                    seek: Some([0xe7; 16]),
+                    ..Default::default()
+                };
+                let mut served = std::collections::BTreeSet::new();
+                for _ in 0..size {
+                    let page = external.select(&catalog, hash, size as u32).await?;
+                    assert!(served.insert(page[0]));
+                }
+                assert_eq!(served, reference.iter().copied().collect());
+                let watch = catalog
+                    .watch_candidates(Some(hash), size as u32, (0, 1))
+                    .await;
+                if size <= WATCH_LIMIT {
+                    assert_eq!(watch?, reference.iter().copied().collect::<Candidates>());
+                } else {
+                    assert!(matches!(watch, Err(FleetCatalogError::Limit)));
+                }
                 for ordinal in 0..size {
                     let candidates = cursor.select(&catalog, hash, size as u32).await?;
                     assert!(cursor.page.len() < PAGE + ATTEMPTS);
                     assert_eq!(candidates.len(), ATTEMPTS);
+                    for (offset, pair) in candidates.iter().enumerate() {
+                        assert_eq!(*pair, reference[(ordinal + offset) % size]);
+                    }
+                }
+                cursor = ServiceSelection::default();
+                // Mix fresh page fetches and tentative first choices. Start
+                // near the end and cross both the wrap and page boundaries.
+                let policy = catalog.service_read_status();
+                let start = size - 3;
+                cursor.seek = Some(reference[start - 1].0.bytes());
+                for ordinal in start..start + size + 1 {
+                    let timeout = Duration::from_secs(1);
+                    assert!(cursor.hint(&catalog, 2, timeout).await?.is_none());
+                    let candidates = match cursor.hint(&catalog, 1, timeout).await? {
+                        Some((index, choices)) => {
+                            assert_eq!(index, [7; 32]);
+                            choices
+                        }
+                        None => {
+                            if size <= PAGE {
+                                assert_eq!(ordinal, start, "small roster required a second scan");
+                            }
+                            let page = cursor.select(&catalog, hash, size as u32).await?;
+                            cursor.source = Some(Source {
+                                names: [7; 32],
+                                generation: policy.generation,
+                                caller: 1,
+                            });
+                            page
+                        }
+                    };
+                    assert_eq!(candidates.len(), ATTEMPTS);
+                    assert!(cursor.page.len() < PAGE + ATTEMPTS);
                     for (offset, pair) in candidates.iter().enumerate() {
                         assert_eq!(*pair, reference[(ordinal + offset) % size]);
                     }

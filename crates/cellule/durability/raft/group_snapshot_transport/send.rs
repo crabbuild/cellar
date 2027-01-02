@@ -132,10 +132,7 @@ impl State {
                 let tcp = self.observed_socket(tcp, metrics::Lane::Data);
                 let name = rustls::pki_types::ServerName::try_from(peer.server_name.clone())
                     .map_err(|_| TransportError::Identity)?;
-                tokio_rustls::TlsConnector::from(self.tls.client.clone())
-                    .connect(name, tcp)
-                    .await
-                    .map_err(|e| TransportError::Tls(e.to_string()))
+                self.connect_tls(name, tcp).await
             })
             .await?;
         let exporter = stream

@@ -3,6 +3,9 @@
 //! Application assignments use a separate TLS channel and an exact boot
 //! proof. Discovery hints and cached liveness never authorize a connection.
 mod client;
+mod credentials;
+pub(crate) use credentials::CallerCredentials;
+pub use credentials::FleetServiceCredentialSource;
 mod names;
 pub use names::{FleetNamedService, FleetServiceInstances, FleetServiceName, FleetServiceWatch};
 mod reads;
@@ -30,6 +33,18 @@ const ADMIT: u8 = 5;
 const DENIED: u8 = 6;
 const EXPIRED: u8 = 7;
 
+/// Read-only directory traffic for this client and its owned resolvers.
+/// These are protocol requests. Count S3 operations on the relay catalog.
+#[derive(Clone, Copy, Debug, Default, serde::Serialize)]
+pub struct FleetServiceRelayTraffic {
+    pub resolves: u64,
+    pub confirms: u64,
+    pub pages: u64,
+    pub direct: u64,
+    pub handshakes: u64,
+    pub rejected: u64,
+}
+
 /// Dedicated TLS 1.3 credentials. The provisioner selects the authorized
 /// peer CAs for this service. Use distinct leaves for each server boot,
 /// callers, storage and discovery. Do not trust a general-purpose client CA.
@@ -37,6 +52,7 @@ const EXPIRED: u8 = 7;
 pub struct FleetServiceCredentials {
     pin: [u8; 32],
     leaf: Arc<CertificateDer<'static>>,
+    trust: Arc<[CertificateDer<'static>]>,
     client: Arc<rustls::ClientConfig>,
     server: Arc<rustls::ServerConfig>,
 }
@@ -45,6 +61,14 @@ impl FleetServiceCredentials {
     /// SHA-256 fingerprint for an explicit application TLS grant.
     pub fn fingerprint(&self) -> [u8; 32] {
         self.pin
+    }
+
+    pub(crate) fn reader_roots(&self) -> Result<Arc<rustls::RootCertStore>, rustls::Error> {
+        let mut roots = rustls::RootCertStore::empty();
+        for cert in self.trust.iter() {
+            roots.add(cert.clone())?;
+        }
+        Ok(Arc::new(roots))
     }
 
     pub(crate) fn worker_tls(
@@ -74,10 +98,12 @@ impl FleetServiceCredentials {
             key,
             &rustls::crypto::ring::default_provider(),
         )?;
-        let (client, server) = super::tls::mutual_tls(trust, Arc::new(identity.into()), ALPN)?;
+        let (client, server) =
+            super::tls::mutual_tls(trust.clone(), Arc::new(identity.into()), ALPN)?;
         Ok(Self {
             pin,
             leaf,
+            trust: trust.into(),
             client: Arc::new(client),
             server: Arc::new(server),
         })

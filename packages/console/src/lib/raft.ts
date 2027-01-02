@@ -399,6 +399,8 @@ export type RaftDiscovery = {
     leaves_ready: number
     retired: number
     paused_for_disruption: boolean
+    managed_inbound_recent?: boolean
+    managed_outbound_recent?: boolean
   } | null
   eligible_peers: number
   observed_peers: number
@@ -417,6 +419,7 @@ export type RaftDiscovery = {
   missing_requests: number
   missing_failures: number
   missing_deferred: number
+  missing_growth_deferred?: number | null
   feed_replies: number
   backoff_reason: string | null
   renewals: number

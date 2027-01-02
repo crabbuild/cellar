@@ -35,7 +35,7 @@ pub(super) struct Directory {
     hints: discovery::Queue,
     safety: Option<watch::Receiver<discovery::Trust>>,
     reservation: usize,
-    checked: u64,
+    initial_poll: Option<watch::Sender<discovery::Trust>>,
     cursor: usize,
     own_revision: u64,
     routers: Option<super::router_directory::RouterDirectory>,
@@ -139,7 +139,7 @@ pub(super) async fn prepare(
         Some(config) => Some((tokio::net::TcpListener::bind(config.bind).await?, config)),
         None => None,
     };
-    let checked = log.domain().mono_ms()?;
+    let mut initial_poll = None;
     let dependencies = targeted
         .then(|| super::registration::endpoint_dependencies(prepared, log))
         .transpose()?;
@@ -191,6 +191,7 @@ pub(super) async fn prepare(
                 .raft_lifecycle()
                 .install_startup_maintenance(&selector)?;
         }
+        let checked = log.domain().mono_ms()?;
         let trust = managed
             .authorization
             .trust_snapshot(remaining(log, deadline)?)
@@ -207,6 +208,13 @@ pub(super) async fn prepare(
                 .await?,
         );
         transport.install_fleet_trust(trust.clone())?;
+        // Startup may publish views, install routes and open gateways before
+        // the directory task starts. Age the initial cut during that work too.
+        if targeted {
+            let (tx, rx) = watch::channel((checked, trust.clone()));
+            transport.bind_fleet_safety(rx)?;
+            initial_poll = Some(tx);
+        }
         reader = Some(managed.authorization.trust_reader());
         rooted = Some(trust);
     }
@@ -263,10 +271,10 @@ pub(super) async fn prepare(
     });
     Ok(Some(Directory {
         reservation: options.directory_reservation(),
-        checked,
+        safety: initial_poll.as_ref().map(watch::Sender::subscribe),
+        initial_poll,
         foca,
         hints,
-        safety: None,
         options: settings,
         registrations,
         trusted: selected,
@@ -333,10 +341,10 @@ async fn safety_poll(
 }
 
 impl Directory {
-    fn fresh(&self) -> bool {
-        self.safety.as_ref().is_none_or(|s| {
-            s.has_changed().is_ok() && crate::asyncrt::mono_ms().saturating_sub(s.borrow().0) < 5000
-        })
+    fn fresh(&self, log: &ReplicaLog) -> bool {
+        self.safety
+            .as_ref()
+            .is_none_or(|s| discovery::current_trust(s, &log.domain()).is_some())
     }
 
     pub(super) fn start(
@@ -349,21 +357,21 @@ impl Directory {
             service.register_control_service(ControlServiceKind::Directory, self.reservation)?;
         let mut foca = self.foca.take();
         let monitor = if self.targeted {
-            let trust = self
-                .rooted
-                .clone()
+            let tx = self
+                .initial_poll
+                .take()
                 .context("targeted discovery requires initial trust")?;
             let reader = self
                 .reader
                 .as_ref()
                 .context("missing trust reader")?
                 .independent();
-            let (tx, rx) = watch::channel((self.checked, trust));
             if let Some(owner) = &mut foca {
                 owner.monitor = service.discovery_monitor();
-                owner.monitor.attach(owner.local, log.domain(), rx.clone());
+                owner
+                    .monitor
+                    .attach(owner.local, log.domain(), tx.subscribe());
             }
-            self.safety = Some(rx);
             Some((tx, reader))
         } else {
             None
@@ -467,7 +475,7 @@ impl Directory {
             drop(RaftCellsOperator::new(observer).close());
             return Err(RuntimeError::Closed);
         }
-        if !self.fresh() {
+        if !self.fresh(log) {
             return Err(RuntimeError::NotReady);
         }
         let (Some(routers), Some(reader), Some(trust)) =
@@ -528,7 +536,7 @@ impl Directory {
             drop(RaftCellsOperator::new(observer).close());
             return Err(RuntimeError::Closed);
         }
-        if !self.fresh() {
+        if !self.fresh(log) {
             return Err(RuntimeError::NotReady);
         }
         let trusted = self
@@ -566,7 +574,7 @@ impl Directory {
                     crate::raft::catalog::CatalogError::Log(error) => RuntimeError::Storage(error),
                     _ => RuntimeError::NotReady,
                 })?;
-            if !self.fresh() {
+            if !self.fresh(log) {
                 return Err(RuntimeError::NotReady);
             }
             let Some(view) = view else {
@@ -646,7 +654,7 @@ impl Directory {
             .ok_or_else(|| anyhow::anyhow!("directory deadline overflow"))?;
         let deadline = original_deadline.map_or(deadline, |original| original.min(deadline));
         self.refresh_trust(log, transport, deadline).await?;
-        if !self.fresh() {
+        if !self.fresh(log) {
             return Ok(());
         }
         let targets = self
@@ -713,7 +721,7 @@ impl Directory {
             },
         ))
         .await;
-        if !self.fresh() {
+        if !self.fresh(log) {
             return Ok(());
         }
         for (trusted, result) in results {
