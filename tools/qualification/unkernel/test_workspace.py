@@ -68,7 +68,10 @@ class Workspace(unittest.TestCase):
     def test_private_workspaces_join_and_cleanup_even_on_failure(self, launch):
         roots = []
 
-        def run(binary, kernel, disk, info, output, root, case, script):
+        def run(binary, kernel, disk, info, output, root, case, script, *, workspace):
+            self.assertEqual(workspace, case == "container")
+            self.assertEqual("-fuse-ld=lld" in script, workspace)
+            self.assertEqual("ip link set lo up" in script, workspace)
             self.assertTrue((root / "cache").is_dir())
             self.assertIn("--offline", script)
             roots.append(root)
@@ -83,7 +86,7 @@ class Workspace(unittest.TestCase):
         self.assertEqual(len(set(roots)), 2)
         self.assertFalse(any(root.exists() for root in roots))
 
-    @patch.object(repo, "launch", side_effect=lambda *args: (report(args[-2]), 6000))
+    @patch.object(repo, "launch", side_effect=lambda *args, **kw: (report(args[-2]), 6000))
     def test_sequential_invocations_cannot_qualify(self, launch):
         with patch.object(ci.time, "monotonic_ns", side_effect=[0, 10_000_000]):
             with self.assertRaisesRegex(ValueError, "overlap"):

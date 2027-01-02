@@ -268,7 +268,7 @@ fn guest_seconds(name: &str) -> Result<u64> {
 }
 
 fn main() -> Result<()> {
-    const USAGE: &str = "usage: native-unkernel [logs|orders|alpine|debian|volume|oci|pdf] (run | once KEY | status KEY | history) [DATA_DIR] [KERNEL] [IMAGE_DIR | ROOTFS SHA256 [ARG ...]]\n       native-unkernel oci (timed | build) DATA_DIR KERNEL ROOTFS SHA256 [ARG ...]\n       native-unkernel stage KERNEL ROUNDS [--ninep]\n       native-unkernel pdf batch DATA_DIR KERNEL IMAGE_DIR PDF...\n       native-unkernel checkpoint (save|resume) DATA_DIR FILE KEY_FILE [KERNEL]\n       native-unkernel prepare [KERNEL]\n       native-unkernel workspace (init|verify) DATA_DIR KEY_FILE [CPUS]\n       native-unkernel workspace cycle DATA_DIR KEY_FILE CPUS START COUNT";
+    const USAGE: &str = "usage: native-unkernel [logs|orders|alpine|debian|volume|oci|pdf] (run | once KEY | status KEY | history) [DATA_DIR] [KERNEL] [IMAGE_DIR | ROOTFS SHA256 [ARG ...]]\n       native-unkernel oci (timed | build | workspace-build) DATA_DIR KERNEL ROOTFS SHA256 [ARG ...]\n       native-unkernel stage KERNEL ROUNDS [--ninep]\n       native-unkernel pdf batch DATA_DIR KERNEL IMAGE_DIR PDF...\n       native-unkernel checkpoint (save|resume) DATA_DIR FILE KEY_FILE [KERNEL]\n       native-unkernel prepare [KERNEL]\n       native-unkernel workspace (init|verify) DATA_DIR KEY_FILE [CPUS]\n       native-unkernel workspace cycle DATA_DIR KEY_FILE CPUS START COUNT";
     let mut args = std::env::args_os().skip(1);
     let first = args.next().context(USAGE)?;
     let (name, action) = match first.to_str() {
@@ -293,10 +293,13 @@ fn main() -> Result<()> {
     };
     // A trusted compiler and linker need a larger disposable guest. Keep the
     // ordinary OCI budget and checkpoint profile unchanged for other callers.
-    let build = action == "build";
+    let workspace_build = action == "workspace-build";
+    let build = action == "build" || workspace_build;
     let timed = build || action == "timed";
     ensure!(!timed || name == "oci", USAGE);
-    let (ram, lifetime) = if build {
+    let (ram, lifetime) = if workspace_build {
+        (2048, 3500)
+    } else if build {
         (1024, 1800)
     } else {
         (96, guest_seconds(name)?)
@@ -321,7 +324,7 @@ fn main() -> Result<()> {
         .unwrap_or_else(|| "examples/.cellule/native-unkernel".into());
     let compute =
         match action.to_str() {
-            Some("run" | "once" | "batch" | "timed" | "build") => {
+            Some("run" | "once" | "batch" | "timed" | "build" | "workspace-build") => {
                 let kernel = args
                     .next()
                     .map(PathBuf::from)

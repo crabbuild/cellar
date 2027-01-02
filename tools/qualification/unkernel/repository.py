@@ -220,13 +220,14 @@ def validate(report, case, suites):
                 artifact_sha256=proof[1], passed=tests)
 
 
-def launch(binary, kernel, disk, info, output, root, case, script):
-    command = [binary, "oci", "build", root / case, kernel, disk, info["rootfs_sha256"],
+def launch(binary, kernel, disk, info, output, root, case, script, *, workspace=False):
+    profile = "workspace-build" if workspace else "build"
+    command = [binary, "oci", profile, root / case, kernel, disk, info["rootfs_sha256"],
                "/bin/sh", "-ec", script, "ci",
                RUST, info["source_sha256"], info["lock_sha256"]]
     print(f"Starting {case} in a fresh Linux guest", flush=True)
     started = time.monotonic_ns()
-    raw = subprocess.check_output(command, cwd=root, timeout=1950,
+    raw = subprocess.check_output(command, cwd=root, timeout=3650 if workspace else 1950,
                                   env=dict(PATH=str(root), CELLULE_UNKERNEL_CACHE=str(root / "cache")))
     elapsed = (time.monotonic_ns() - started) // 1000
     report = json.loads(raw)

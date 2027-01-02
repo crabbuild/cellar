@@ -40,6 +40,22 @@ grep -c '"reason":"compiler-artifact".*"fresh":true' /tmp/check.json
 sed -n 's|^{"reason":"compiler-artifact".*"manifest_path":"/opt/src/\([^"]*\)/Cargo.toml".*|\1|p' /tmp/check.json > /tmp/paths
 sort -u /tmp/paths
 """
+# GNU ld can exceed 2 GiB just linking the default container tests.
+# Select the pinned Rust toolchain's single-threaded LLD for this guest
+# only, without changing Cargo flags or invalidating unrelated artifacts.
+CONTAINER = r"""
+# Remote-controller TLS tests bind 127.0.0.1. Do not attach a network device.
+/run/kw-lower/bin/busybox ip link set lo up
+export GCC_LD="$(rustc --print sysroot)/lib/rustlib/aarch64-unknown-linux-gnu/bin/gcc-ld"
+test -x "$GCC_LD/ld.lld"
+mkdir /tmp/toolchain
+cat > /tmp/toolchain/cc <<'CC'
+#!/bin/sh
+exec /usr/bin/cc -B"$GCC_LD/" -fuse-ld=lld -Wl,--threads=1 "$@"
+CC
+chmod 755 /tmp/toolchain/cc
+export PATH=/tmp/toolchain:$PATH
+"""
 TEST = r"""
 cargo nextest --version
 # Inventory the native builder's tests before removing its binaries. A
@@ -78,6 +94,8 @@ def script(case):
         body = f"package={package}\ntargets='{flags}'\nbinaries='{' '.join(binaries)}'\n" + TEST
     else:
         body = {"cold": COLD, "check": CHECK}[case]
+    if case == "container":
+        body = CONTAINER + body
     return START + f"job={case}\necho $job > \"$owner\"\n" + body + END
 
 
@@ -133,7 +151,8 @@ def wave(binary, kernel, disk, info, output, cases):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
             (root / "cache").mkdir(mode=0o700)
-            report, elapsed = repo.launch(binary, kernel, disk, info, output, root, case, script(case))
+            report, elapsed = repo.launch(binary, kernel, disk, info, output, root, case, script(case),
+                                          workspace=case == "container")
             return dict(validate(report, case, info), process_us=elapsed)
 
     start = time.monotonic_ns()
