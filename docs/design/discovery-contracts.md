@@ -121,10 +121,10 @@ and rollback require a fresh boot. Never accept two availability sources.
    and increment revisions. Only exact, live successors may reuse the
    writer’s last readback once for If-Match. A losing writer stops.
    Never assume cross-key atomicity.
-4. Read back each operation, digest and committed version before confirming
-   renewal. Resolve lost replies by receipt. For unchanged rows verify the
-   original version, timestamp and expiry. Never refresh a row from a later
-   batch timestamp. Missing evidence blocks use.
+4. [Enroll](../../crates/cellule/durability/raft/fleet_catalog/service_batches/confirmation.rs) before RPC. Share versioned GETs within one catalog and domain.
+   Require the pinned writer, epoch, exact signed renewal, confirmed CAS and authenticated reply.
+   Recheck publication and denials after the reply. Resolve uncertainty by independent readback.
+   Require original versions, timestamps and expiry for carried rows.
 5. Require [versioned reads](https://docs.aws.amazon.com/AmazonS3/latest/API/API_GetObject.html)
    and qualified commit timestamps. Retain original
    versions through all validity and retry windows. Apply the existing
@@ -198,7 +198,7 @@ published process verification. A gossip observation cannot create a peer
 pool, enroll a host or establish leadership. Only a committed group transition
 can change voters.
 
-Preserve the 250 ms managed poll and five-second trust ceiling. When S3
+Poll the mutable head every 250 ms. Only verified pin and head renew five-second trust. When S3
 is unavailable, block actions missing fresh evidence. On local supersession
 fence immediately. Existing groups retain their lease, log and durability
 limits. Require both majorities in joint consensus. Never downgrade a

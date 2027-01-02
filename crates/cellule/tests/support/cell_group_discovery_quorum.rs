@@ -47,6 +47,9 @@ mod rustfs;
 mod service_fleet;
 use service_fleet::{Services, Workload};
 
+#[path = "cell_group_discovery_processes.rs"]
+pub(super) mod process_fleet;
+
 type Issuer = rcgen::CertifiedIssuer<'static, rcgen::KeyPair>;
 
 // Force a publication after witness confirmation but before exclusion.
@@ -512,6 +515,10 @@ async fn boot(
         .prepare(&first, remote.clone(), &ca, &owners, fallback)
         .await?;
     let domain = first.domain.clone();
+    if process_fleet::enabled()? {
+        ensure!(owners.is_empty() && !fallback);
+        return Box::pin(process_fleet::trial(first, ca, prepared)).await;
+    }
     let mut cluster = Box::pin(ManagedCluster::start_with_applications(
         first,
         &[7],
@@ -846,7 +853,13 @@ async fn exercise(
             Workload::Load(load) => Box::pin(load.run(&before, revision, fallback)).await?,
             Workload::Full(load, meter) => {
                 ensure!(!fallback);
-                Box::pin(meter.run(&load, &before, revision, &observer, &seeds)).await?;
+                Box::pin(meter.run(
+                    &load,
+                    &before,
+                    revision,
+                    service_fleet::benchmark::Storage::Local(&observer, &seeds),
+                ))
+                .await?;
                 repair = Some(meter.begin("repair"));
             }
             Workload::Churn(churn) => {

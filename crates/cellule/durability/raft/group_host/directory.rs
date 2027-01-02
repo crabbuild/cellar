@@ -7,7 +7,7 @@ use crate::application::consensus::group_client::ControlServiceKind;
 use crate::raft::discovery;
 use crate::raft::hosting::RaftCellsOperator;
 use crate::raft::{
-    catalog::NodeRegistration,
+    catalog::{NodeRegistration, NodeView},
     fleet_catalog::{FleetHostAuthorization, FleetTrustReader, FleetTrustSnapshot},
     host::RaftNodeDirectoryOptions,
     storage::ReplicaLog,
@@ -27,6 +27,7 @@ enum Trusted {
 pub(super) struct Directory {
     options: RaftNodeDirectoryOptions,
     registrations: Vec<NodeRegistration>,
+    published: BTreeMap<cellule_logic::consensus::ClusterId, NodeView>,
     trusted: Vec<Trusted>,
     reader: Option<FleetTrustReader>,
     rooted: Option<FleetTrustSnapshot>,
@@ -211,6 +212,7 @@ pub(super) async fn prepare(
         rooted = Some(trust);
     }
     let mut own_revision = 0;
+    let mut published = BTreeMap::new();
     for registration in &registrations {
         let view = registration
             .publication(own.clone(), remaining(log, deadline)?)
@@ -218,7 +220,10 @@ pub(super) async fn prepare(
             .publish(remaining(log, deadline)?)
             .await?;
         own_revision = own_revision.max(view.revision());
-        transport.accept_node_view(view, &own)?;
+        transport.accept_node_view(view.clone(), &own)?;
+        if targeted && rooted.is_some() {
+            published.insert(registration.cluster(), view);
+        }
         if let Some(trust) = &rooted {
             for node in trust.nodes().iter().filter(|n| {
                 n.node() != local.node
@@ -269,6 +274,7 @@ pub(super) async fn prepare(
         safety: None,
         options: settings,
         registrations,
+        published,
         trusted: selected,
         reader,
         rooted,
@@ -310,14 +316,33 @@ async fn safety_poll(
 ) -> anyhow::Result<()> {
     use crate::raft::fleet_catalog::FleetCatalogError;
     let mut current = updates.borrow().1.clone();
+    let mut initial = true;
+    let mut last_complete = None;
     while !*stop.borrow() {
         let at = log.domain().mono_ms()?;
-        match reader.refresh(Some(&current), Duration::from_secs(5)).await {
-            Ok(trust) => {
+        let timeout = Duration::from_secs(5);
+        let result = if initial {
+            initial = false;
+            reader.refresh(Some(&current), timeout).await.map(Some)
+        } else if last_complete.take() == Some(at / 1000) {
+            // Every slot still reads the mutable authority. Verify the
+            // immutable creation pin once per second, on change or after
+            // any failed poll. Only a complete cut advances the watch.
+            reader.probe(&current, timeout).await
+        } else {
+            reader.poll(&current, timeout).await.map(Some)
+        };
+        match result {
+            Ok(None) => {
+                require_local(&current, log)?;
+                last_complete = Some(at / 1000);
+            }
+            Ok(Some(trust)) => {
                 require_local(&trust, log)?;
                 current = transport.install_refreshed_fleet_trust(trust)?;
                 require_local(&current, log)?;
                 updates.send_replace((at, current.clone()));
+                last_complete = Some(at / 1000);
             }
             Err(error @ (FleetCatalogError::Conflict | FleetCatalogError::Corrupt(_))) => {
                 return Err(error.into())
@@ -326,7 +351,7 @@ async fn safety_poll(
         }
         crate::asyncrt::select! {
             _ = stop.changed() => break,
-            _ = crate::asyncrt::sleep(Duration::from_millis(250)) => (),
+            _ = crate::asyncrt::sleep(reader.next_poll_delay()?) => (),
         }
     }
     Ok(())
@@ -693,6 +718,9 @@ impl Directory {
                 batch.push((self.registrations[0].clone(), Trusted::Enrolled(host.clone())));
             }
         }
+        // A timer can rule out local supersession by comparing the exact
+        // startup publication. This check cannot install or refresh a route.
+        let published = original_deadline.is_none().then_some(&self.published);
         let results = futures_util::future::join_all(batch.into_iter().map(
             |(registration, trusted)| async move {
                 let result = transport
@@ -704,6 +732,22 @@ impl Directory {
                                 registration.observe_node(peer, timeout).await
                             }
                             Trusted::Enrolled(node) => {
+                                if let Some(own) = published
+                                    .and_then(|views| views.get(&registration.cluster()))
+                                    .filter(|view| {
+                                        node.matches_peer(view.peer())
+                                            && node.storage_instance()
+                                                == Some(view.storage_instance())
+                                    })
+                                {
+                                    match registration.local_view_unchanged(own, timeout).await {
+                                        Ok(true) => return Ok(Ok(None)),
+                                        Err(error) => return Ok(Err(error)),
+                                        Ok(false) => (),
+                                    }
+                                }
+                                let timeout = remaining(log, deadline)
+                                    .map_err(|_| crate::raft::transport::TransportError::Timeout)?;
                                 registration.observe_fleet_node(node, timeout).await
                             }
                         })

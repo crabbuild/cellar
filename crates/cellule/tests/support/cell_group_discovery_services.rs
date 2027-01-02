@@ -67,6 +67,7 @@ pub(super) struct Prepared {
     churn: Option<churn::Churn>,
     full: Option<benchmark::Meter>,
     load_hosts: Vec<Monitor>,
+    pub(super) workers: Option<Arc<super::process_fleet::Workers>>,
     domain: Arc<ExecutionDomain>,
     remote: Handle,
     pending: Vec<Registration>,
@@ -135,6 +136,7 @@ impl Services {
                 _ => None,
             },
             load_hosts: Vec::new(),
+            workers: None,
             metered: owners.is_empty().then(|| first.store.clone()),
             domain: first.domain.clone(),
             remote,
@@ -524,6 +526,7 @@ impl Prepared {
             load,
             mut churn,
             mut load_hosts,
+            workers,
             full,
             domain,
             remote,
@@ -675,15 +678,20 @@ impl Prepared {
                 // A fresh local view may still predate the last registration.
                 // Prove the whole fleet has converged before either steady-state
                 // sample. Keep all background traffic in both measurements.
-                ensure!(load_hosts.len() == 4 && monitors.len() == 996);
+                ensure!(
+                    load_hosts.len() == if workers.is_some() { 0 } else { 4 }
+                        && monitors.len() == 996
+                );
                 load_hosts.extend(monitors.iter().cloned());
                 let rx = monitors[0].loopback_updates().context("service watch")?;
-                Box::pin(super::converge(
+                Box::pin(super::super::partition_tests::wait_for_convergence(
                     &rx,
                     &load_hosts,
                     1000,
                     cut.revision(),
                     &registered,
+                    None,
+                    workers.as_deref(),
                 ))
                 .await
                 .context("pre-load fleet convergence")?;

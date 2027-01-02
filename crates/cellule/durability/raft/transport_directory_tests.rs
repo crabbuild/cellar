@@ -131,6 +131,51 @@ impl Publisher {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_watch_only_suppresses_the_exact_installed_view() -> anyhow::Result<()> {
+    use object_store::ObjectStore;
+    let timeout = Duration::from_secs(5);
+    let publisher = Publisher::new(peer(1)?).await?;
+    let registration = publisher
+        .namespace
+        .register_node_storage(&publisher.log, timeout)
+        .await?;
+    let installed = publisher.view().await?;
+    assert!(
+        registration
+            .local_view_unchanged(&installed, timeout)
+            .await?
+    );
+    let changed = publisher.conflicting_attempt().await?;
+    assert!(
+        !registration
+            .local_view_unchanged(&installed, timeout)
+            .await?
+    );
+    // The watcher cannot supply an endpoint or let an ordinary read
+    // install one after loss of the permanent pin.
+    let key = |leaf: &str| {
+        object_store::path::Path::from(format!(
+            "raft/{}/nodes/{}/{leaf}",
+            hex::encode([1; 16]),
+            hex::encode(publisher.peer.node.bytes())
+        ))
+    };
+    publisher.store.delete(&key("pin")).await?;
+    assert!(registration
+        .observe_node(&publisher.peer, timeout)
+        .await
+        .is_err());
+    publisher.store.delete(&key("view")).await?;
+    assert!(!registration.local_view_unchanged(&changed, timeout).await?);
+    publisher.close().await?;
+    assert!(registration
+        .local_view_unchanged(&installed, timeout)
+        .await
+        .is_err());
+    Ok(())
+}
+
 fn peer(id: u8) -> anyhow::Result<RaftPeerNode> {
     Ok(RaftPeerNode {
         node: NodeId::new([id; 16])?,

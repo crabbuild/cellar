@@ -67,6 +67,56 @@ fn only_acknowledged_opted_in_renewals_share_confirmation() {
 }
 
 #[tokio::test]
+async fn readback_is_bound_to_one_pending_rpc_and_owner() {
+    let domain = asyncrt::ExecutionDomain::new(tokio::runtime::Handle::current());
+    let other = asyncrt::ExecutionDomain::new(tokio::runtime::Handle::current());
+    let owner = domain.services().domain_token().unwrap();
+    let foreign = other.services().domain_token().unwrap();
+    let io = confirmation::Confirmations::default();
+    let enroll = || io.enroll(&owner, b"signed", [1; 32], 7).unwrap();
+    let claim = || io.claim(&owner, b"signed", [1; 32], 7);
+    let proof = Arc::new(confirmation::Proof {
+        committed: Committed {
+            batch: Arc::new(batch()),
+            token: "token".into(),
+            version: "version".into(),
+            modified: 10_000,
+        },
+        head: Head::new(
+            [1; 16],
+            [2; 16],
+            FleetReplicaSeparation::Nodes,
+            std::num::NonZeroU16::MIN,
+        ),
+    });
+    assert!(claim().is_none());
+    let first = enroll();
+    assert!(io.enroll(&owner, b"signed", [1; 32], 7).is_none());
+    assert!(io.claim(&foreign, b"signed", [1; 32], 7).is_none());
+    assert!(io.claim(&owner, b"changed", [1; 32], 7).is_none());
+    assert!(io.claim(&owner, b"signed", [2; 32], 7).is_none());
+    assert!(io.claim(&owner, b"signed", [1; 32], 8).is_none());
+    let delayed = claim().unwrap();
+    assert!(claim().is_none());
+    drop(first);
+    let next = enroll();
+    assert!(delayed.send(proof.clone()).is_err());
+    assert!(next.finish(Some(7)).is_none());
+    for generation in [None, Some(8), Some(7)] {
+        let submitted = enroll();
+        assert!(claim().unwrap().send(proof.clone()).is_ok());
+        let received = submitted.finish(generation);
+        assert_eq!(received.is_some(), generation == Some(7));
+        if let Some(received) = received {
+            assert!(Arc::ptr_eq(&proof, &received));
+        }
+        assert!(claim().is_none());
+    }
+    domain.shutdown().await;
+    other.shutdown().await;
+}
+
+#[tokio::test]
 async fn batch_reads_enter_the_catalog_clock_and_refuse_a_closed_owner() -> anyhow::Result<()> {
     let domain = asyncrt::ExecutionDomain::new(tokio::runtime::Handle::current());
     let directory = tempfile::tempdir()?;
@@ -355,6 +405,7 @@ fn pending(n: u8, deadline: u64) -> (Pending, oneshot::Receiver<Result<Receipt>>
             pulse,
             grant,
             deadline,
+            confirmation: None,
             reply,
         },
         rx,
@@ -912,6 +963,7 @@ impl FleetCatalog {
             pulse: current.rows[0].pulse.clone(),
             grant,
             deadline: u64::MAX,
+            confirmation: None,
             reply,
         };
         let before = self.object_traffic().batches;

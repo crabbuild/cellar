@@ -26,6 +26,63 @@ class FleetTraffic(unittest.TestCase):
                           lease=dict(PUT=30, HEAD=30), ordinary=dict(LIST=30)),
             read_detail={}, statuses={"200": 1812}, pending=0, cancelled=0))
 
+    def test_versions_exclude_only_proven_cas_rejections(self):
+        inventory = dict(objects=32, min_versions=2, versions=64, current_bytes=1024, historical_bytes=2048)
+        writes = dict(puts=64, conditional_puts=64, confirmed_puts=64, conflicts=0,
+                      attempted_write_bytes=3072, confirmed_write_bytes=3072)
+        verify = full_fleet.verify_heartbeat_inventory
+        self.assertEqual(verify(inventory, writes), writes)
+        with self.assertRaises(ValueError):
+            verify(inventory, dict(writes, attempted_write_bytes=3073))
+        writes.update(puts=65, conditional_puts=65, conflicts=1, attempted_write_bytes=3100)
+        self.assertEqual(verify(inventory, writes), writes)
+        for key, value in (("objects", 31), ("min_versions", 1), ("versions", 63),
+                           ("versions", 65), ("current_bytes", 1052), ("historical_bytes", 2047)):
+            with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                verify(dict(inventory, **{key: value}), writes)
+        for key, value in (("confirmed_puts", None), ("conflicts", True), ("conflicts", 0),
+                           ("conditional_puts", 64), ("attempted_write_bytes", 3072),
+                           ("attempted_write_bytes", 100000), ("confirmed_write_bytes", 3000)):
+            with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                verify(inventory, dict(writes, **{key: value}))
+        # Even if storage committed all confirmed writes, an additional
+        # ambiguous attempt cannot be treated as a conflict.
+        with self.assertRaises(ValueError):
+            verify(inventory, dict(writes, puts=66, conditional_puts=66))
+
+    def test_independent_storage_requires_all_workers_and_exact_http_sum(self):
+        def sample():
+            row = self.sample("idle")
+            row["workload"]["managed_trust_reads"] = 8
+            row["storage"] = [dict(pid=pid, trust_reads=2, leases=1, http=dict(
+                attempts=dict(lease=dict(PUT=1), fleet_head=dict(GET=1), node_directory=dict(GET=2)),
+                statuses={"200": 4}, pending=0, cancelled=0, read_detail={})) for pid in range(2, 6)]
+            row["coordinator_http"] = json.loads(json.dumps(row["http"]))
+            row["http"]["attempts"]["lease"]["PUT"] += 4
+            row["http"]["attempts"]["fleet_head"]["GET"] += 4
+            row["http"]["attempts"]["node_directory"] = dict(GET=8)
+            row["http"]["statuses"]["200"] += 16
+            return row
+
+        pids = full_fleet.PIDS + json.dumps(dict(coordinator=1, storage=[2, 3, 4, 5]))
+        full_fleet.verify_storage(pids, [sample()], 4)
+        for invalid in ("", pids + "\n" + pids, pids.replace("[2,", "[1,"), pids.replace("[2,", "[3,")):
+            with self.assertRaises(ValueError):
+                full_fleet.verify_storage(invalid, [sample()], 4)
+        for change in (dict(pid=4), dict(leases=0), dict(trust_reads=0), dict(trust_reads=3)):
+            row = sample()
+            row["storage"][0].update(change)
+            with self.assertRaises(ValueError):
+                full_fleet.verify_storage(pids, [row], 4)
+        row = sample()
+        row["storage"].pop()
+        with self.assertRaises(ValueError):
+            full_fleet.verify_storage(pids, [row], 4)
+        row = sample()
+        row["http"]["attempts"]["node_directory"]["GET"] -= 1
+        with self.assertRaisesRegex(ValueError, "reconcile"):
+            full_fleet.verify_storage(pids, [row], 4)
+
     def test_archive_mode_and_read_breakdown_are_verified(self):
         sample = self.sample("uniform")
         sample["workload"]["archive_interval_ms"] = 10_000

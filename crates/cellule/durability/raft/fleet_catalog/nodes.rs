@@ -517,6 +517,7 @@ impl FleetHostAuthorization {
                 incarnation: source.incarnation,
                 turn: Mutex::new(()),
                 heartbeat_io: source.heartbeat_io.clone(),
+                managed_polls: source.managed_polls.clone(),
                 service_reads: source.service_reads.clone(),
                 service_batches: None,
                 node_claims: Default::default(),
@@ -582,6 +583,10 @@ impl FleetHostAuthorization {
         let verified = crate::bucket::CatalogPurpose::ManagedTrust
             .during(self.catalog.base_trust(previous, timeout))
             .await?;
+        self.check_running_trust(verified)
+    }
+
+    fn check_running_trust(&self, verified: FleetTrustSnapshot) -> Result<FleetTrustSnapshot> {
         self.require_running_successor(
             verified
                 .node(self.node)
@@ -785,6 +790,16 @@ impl FleetHostAuthorization {
     }
 }
 
+// Only recurring safety probes share a slot. Wake before the next
+// boundary on the catalog clock. Budget collection inside the old 250 ms
+// sleep, including on a single-host catalog or after a missed slot.
+const POLL_MS: u64 = 250;
+pub(super) const POLL_COLLECT_MS: u64 = 10;
+
+fn poll_delay(now: u64) -> Duration {
+    Duration::from_millis((POLL_MS - now % POLL_MS).saturating_sub(POLL_COLLECT_MS))
+}
+
 /// Separately budgeted metadata adapter with boot-scoped discovery renewal.
 #[derive(Clone)]
 pub(crate) struct FleetTrustReader {
@@ -810,6 +825,104 @@ impl FleetTrustReader {
         timeout: Duration,
     ) -> Result<FleetTrustSnapshot> {
         self.authorization.refresh_trust(previous, timeout).await
+    }
+
+    pub(crate) fn next_poll_delay(&self) -> Result<Duration> {
+        self.authorization
+            .catalog
+            .inner
+            .domain
+            .mono_ms()
+            .map(poll_delay)
+            .map_err(|_| FleetCatalogError::Closed)
+    }
+
+    // Only a complete pin/head pair can renew trust. Direct refresh,
+    // startup and recovery never enter either timer queue.
+    pub(crate) async fn poll(
+        &self,
+        previous: &FleetTrustSnapshot,
+        timeout: Duration,
+    ) -> Result<FleetTrustSnapshot> {
+        self.poll_inner(previous, timeout, false)
+            .await?
+            .ok_or(FleetCatalogError::Unconfirmed)
+    }
+
+    // A negative change check cannot install a new authorization or move
+    // its clock. Any change requires a complete read in the same turn.
+    pub(crate) async fn probe(
+        &self,
+        previous: &FleetTrustSnapshot,
+        timeout: Duration,
+    ) -> Result<Option<FleetTrustSnapshot>> {
+        self.poll_inner(previous, timeout, true).await
+    }
+
+    async fn poll_inner(
+        &self,
+        previous: &FleetTrustSnapshot,
+        timeout: Duration,
+        probe: bool,
+    ) -> Result<Option<FleetTrustSnapshot>> {
+        use crate::bucket::CatalogPurpose;
+        let catalog = &self.authorization.catalog;
+        let inner = catalog.inner.clone();
+        // Keep incomplete observations separate. Seal before the first
+        // GET, including when a changed head forces a second observation.
+        let observe = |head_only: bool| {
+            let source = inner.clone();
+            let group = service_observations::Group {
+                phase: CatalogPurpose::ManagedTrust,
+                generation: u64::from(head_only),
+            };
+            inner
+                .managed_polls
+                .enqueue(&inner.domain, group, None, async move {
+                    if head_only {
+                        return source
+                            .read_head()
+                            .await?
+                            .ok_or(FleetCatalogError::MissingRoot);
+                    }
+                    let cut = source.current().await?;
+                    Ok((cut.head, cut.token))
+                })
+        };
+        let read = catalog.run(timeout, async {
+            let (head, token) = observe(probe)?
+                .await
+                .map_err(service_observations::failure)?;
+            let mut snapshot = inner.snapshot(head, token)?;
+            if probe {
+                if snapshot.revision() < previous.revision {
+                    return Err(FleetCatalogError::Conflict);
+                }
+                if snapshot.revision() == previous.revision {
+                    // trust_at checks catalog, identity, partitions and the
+                    // canonical digest before returning the previous view.
+                    let same = catalog.trust_at(&snapshot, Some(previous)).await?;
+                    self.authorization.check_running_trust(same)?;
+                    return Ok(None);
+                }
+                let (head, token) = observe(false)?
+                    .await
+                    .map_err(service_observations::failure)?;
+                if head.revision < snapshot.revision()
+                    || (head.revision == snapshot.revision() && head != snapshot.head)
+                {
+                    return Err(FleetCatalogError::Conflict);
+                }
+                snapshot = inner.snapshot(head, token)?;
+            }
+            let verified = catalog.trust_at(&snapshot, Some(previous)).await?;
+            self.authorization.check_running_trust(verified).map(Some)
+        });
+        inner
+            .domain
+            .run(CatalogPurpose::ManagedTrust.during(read))
+            .await
+            .map_err(|_| FleetCatalogError::Closed)?
     }
 
     pub(crate) async fn authorize_group_at_least(

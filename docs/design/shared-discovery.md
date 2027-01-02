@@ -147,17 +147,17 @@ fallback. Never replay a mutation whose outcome is unknown.
 | Storage hosts | Verified active peer set and paged controller inventory | Storage admission authorizes placement evaluation |
 | Raft groups | Local replicas, replication load and concurrent movement | A new group on existing hosts creates no new gossip participants |
 
-The single-process [mixed benchmark](../../tools/multi-raft/full_fleet.py) runs 996 services, four hosts and two three-voter groups.
-Qualify [1,000 storage hosts](multi-raft/fleet-scale.md#scope-and-sizing) separately. Check idle and loaded reads with
-`--idle-reads-under 100 --assignment-reads-per-thousand-under 50`. Use `--production-archive` for the default 10-second interval instead of 100 ms.
+The [mixed benchmark](../../tools/multi-raft/full_fleet.py) runs 996 services, four storage hosts and two RF3 groups.
+Use `--storage-processes 4` for separate host processes on one machine and `--production-archive` for the default 10-second interval.
+Apply `--idle-reads-under 100 --assignment-reads-per-thousand-under 50`. Qualify [1,000 storage hosts](multi-raft/fleet-scale.md#scope-and-sizing) separately.
 
 [Granted reads](discovery-contracts.md) share one catalog family and execution domain. Budget refreshes per independent reader domain.
 
 | Source of S3 requests | Nominal requests per second before retries | What can change |
 | --- | ---: | --- |
-| Managed pin and head, 250 ms interval | 8,000 for 1,000 hosts | Preserve direct [safety polls](multi-raft/discovery-operations.md#keep-trust-current) |
-| Mixed pin and head, 500 ms for services | 3,984 for listeners plus 32 for managed hosts | [Collect](../../crates/cellule/durability/raft/fleet_catalog/service_observations.rs) listener and renewal checks for 225 ms before I/O. Listeners sleep 275 ms between checks |
-| Mixed service heartbeats, five-second mean before contention | 199.2 individual PUTs | 32 staggered batches average 6.4 PUTs. Group opted-in confirmation GETs by shard and policy for 4 ms before I/O. Verify each receipt |
+| Managed trust on a stable catalog | 5,000 for 1,000 independent hosts | [Poll the head](multi-raft/discovery-operations.md#keep-trust-current) every 250 ms. A complete pin and head read replaces one poll each second. Changes require immediate full verification |
+| Mixed pin and head, 500 ms for services | 3,984 for listeners plus 20 for four stable managed hosts | [Collect](../../crates/cellule/durability/raft/fleet_catalog/service_observations.rs) listener and renewal checks for 225 ms before I/O. Listeners sleep 275 ms between checks |
+| Mixed service heartbeats, five-second mean before contention | 199.2 individual PUTs | 32 staggered batches average 6.4 PUTs and 6.4 writer readbacks. [Enrolled publishers](discovery-contracts.md) may share that GET. Budget additional confirmation reads per independent publisher domain |
 
 These are sizing calculations. Count index pages, receipt reads, retries,
 version storage and transferred bytes separately. The batch estimate assumes

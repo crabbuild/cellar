@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 use std::{collections::BTreeSet, time::Duration};
 use tokio::sync::watch;
 
-fn assignment(node: NodeId, count: u16) -> u16 {
+pub(super) fn assignment(node: NodeId, count: u16) -> u16 {
     let digest = Sha256::digest(node.bytes());
     (u64::from_be_bytes(digest[..8].try_into().unwrap()) % u64::from(count)) as u16
 }
@@ -191,7 +191,16 @@ pub(super) async fn converge(
     minimum_revision: u64,
     services: &[Peer],
 ) -> Result<()> {
-    wait_for_convergence(rx, observers, expected, minimum_revision, services, None).await
+    wait_for_convergence(
+        rx,
+        observers,
+        expected,
+        minimum_revision,
+        services,
+        None,
+        None,
+    )
+    .await
 }
 
 /// Count from the final scheduled handoff, including admission and any
@@ -205,7 +214,16 @@ pub(super) async fn after_join(
     scheduled: u64,
 ) -> Result<()> {
     ensure!(observers.len() == 1000 && services.len() == 996);
-    wait_for_convergence(rx, observers, 1000, revision, services, Some(scheduled)).await
+    wait_for_convergence(
+        rx,
+        observers,
+        1000,
+        revision,
+        services,
+        Some(scheduled),
+        None,
+    )
+    .await
 }
 
 // Diagnostics only. Keep the deadline anchored to the scheduled handoff
@@ -284,13 +302,14 @@ fn churn_timing_counts_only_new_automatic_renewals() -> Result<()> {
     Ok(())
 }
 
-async fn wait_for_convergence(
+pub(super) async fn wait_for_convergence(
     rx: &watch::Receiver<Trust>,
     observers: &[Monitor],
     expected: usize,
     minimum_revision: u64,
     services: &[Peer],
     scheduled: Option<u64>,
+    workers: Option<&super::quorum_tests::process_fleet::Workers>,
 ) -> Result<()> {
     let start = asyncrt::mono_ms();
     let mut window = scheduled.map(|_| RenewalWindow::start(observers));
@@ -402,13 +421,26 @@ async fn wait_for_convergence(
             }
             samples.push(sample);
         }
+        let mut storage_current = 0;
+        if let Some(workers) = workers {
+            ensure!(scheduled.is_none());
+            for (node, count, recent, current) in workers
+                .observations(&rosters, cut.revision(), expected)
+                .await?
+            {
+                ensure!(seen.insert(node));
+                storage_current += usize::from(current);
+                samples.push((count, recent, 0, 0, 0, 0));
+            }
+        }
         let edges: usize = samples.iter().map(|s| s.0).sum();
         let target: usize = rosters.values().map(|r| r.len() * (r.len() - 1)).sum();
         let recent = samples.iter().filter(|s| s.1).count();
-        let current = observers
-            .iter()
-            .filter(|o| o.loopback_current(cut.revision()))
-            .count();
+        let current = storage_current
+            + observers
+                .iter()
+                .filter(|o| o.loopback_current(cut.revision()))
+                .count();
         let failed: u64 = samples.iter().map(|s| s.2).sum();
         let elapsed = asyncrt::mono_ms().saturating_sub(start);
         eprintln!("partitions: {count}, local observations {edges}/{target}, recent inbound {recent}, current trust {current}, failed {failed}");

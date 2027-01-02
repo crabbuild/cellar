@@ -44,12 +44,17 @@ pub fn counter_class_with_callback(
         })?)
 }
 
-pub async fn peer_fixture(f: &Fixture, id: u8) -> Result<Fixture> {
+pub fn peer_spec(f: &Fixture, id: u8) -> Result<cellule::raft::hosting::FleetNodeSpec> {
     let mut spec = f.spec.clone();
     spec.node = NodeId::new([id; 16])?;
     spec.disk = DiskLineage::new([id + 10; 16])?;
     spec.physical_host = IncarnationId::new([id + 90; 16])?;
     spec.label = format!("shared-managed-{id}");
+    Ok(spec)
+}
+
+pub async fn peer_fixture(f: &Fixture, id: u8) -> Result<Fixture> {
+    let spec = peer_spec(f, id)?;
     let cut = f.catalog.read(TIMEOUT).await?;
     f.catalog
         .register_node(&cut, &request(id, cut.revision()), &spec, TIMEOUT)
@@ -1123,6 +1128,31 @@ pub async fn seed_group(
     expected_cells: u64,
 ) -> Result<SeededCells> {
     let index = leader(&hosts[..3], history).await?;
+    let seeded = seed_on(&hosts[index], history).await?;
+    tokio::time::timeout(TIMEOUT, async {
+        loop {
+            if hosts.iter().take(3).all(|host| {
+                RaftCellsOperator::new(host)
+                    .resource_usage()
+                    .host
+                    .controller
+                    .groups
+                    == expected_groups
+                    && RaftCellsOperator::new(host)
+                        .resource_usage()
+                        .retained_manifest_cells
+                        == Some(expected_cells)
+            }) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    Ok(seeded)
+}
+
+pub async fn seed_on(host: &RaftCells, history: GroupHistory) -> Result<SeededCells> {
     let retry = u64::try_from(
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)?
@@ -1139,7 +1169,7 @@ pub async fn seed_group(
             cell: CellId::new(format!("Counter:cold-{i}"))?,
             incarnation: IncarnationId::new([91; 16])?,
         };
-        let handle = hosts[index].cell(cell.clone())?;
+        let handle = host.cell(cell.clone())?;
         handle
             .enroll(
                 CellEnrollmentRequest {
@@ -1161,26 +1191,6 @@ pub async fn seed_group(
         cells.push(cell);
         receipts.push(receipt);
     }
-    tokio::time::timeout(TIMEOUT, async {
-        loop {
-            if hosts.iter().take(3).all(|host| {
-                RaftCellsOperator::new(host)
-                    .resource_usage()
-                    .host
-                    .controller
-                    .groups
-                    == expected_groups
-                    && RaftCellsOperator::new(host)
-                        .resource_usage()
-                        .retained_manifest_cells
-                        == Some(expected_cells)
-            }) {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await?;
     Ok(SeededCells {
         cells,
         receipts,

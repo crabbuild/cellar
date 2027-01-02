@@ -443,6 +443,31 @@ impl NodeRegistration {
         .await
     }
 
+    // Negative-only watch for the process we published and installed.
+    // The caller must read the full pin and view for any new endpoint.
+    pub(crate) async fn local_view_unchanged(
+        &self,
+        published: &NodeView,
+        timeout: Duration,
+    ) -> Result<bool, CatalogError> {
+        let deadline = self.deadline(timeout)?;
+        let local = self.log.limits();
+        if published.cluster != self.cluster
+            || published.peer.node != local.node
+            || published.peer.disk != local.disk
+            || published.peer.process != local.process
+            || published.instance.bytes() != self.pin.storage_instance
+        {
+            return Ok(false);
+        }
+        let key = self.key(local.node, "view");
+        let Some(bytes) = self.until(deadline, self.inner.read(&key)).await? else {
+            return Ok(false);
+        };
+        let view: View = wire::decode(NODE_VIEW, &bytes, self.inner.limit)?;
+        Ok(view.decode(self.cluster, &published.peer, &self.pin)? == *published)
+    }
+
     /// A catalog enrollment provides registration identity, never invented
     /// addresses or a dummy group. The exact directory key supplies endpoints.
     pub(crate) async fn observe_fleet_node(

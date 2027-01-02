@@ -320,7 +320,7 @@ impl FleetCatalog {
             stream.flush().await?;
             return Ok(());
         }
-        let code = match catalog.receive_heartbeat(&request).await {
+        let code = match catalog.receive_heartbeat(&request, tls.fingerprint()).await {
             Ok(()) => ACCEPTED,
             Err(
                 FleetCatalogError::Conflict

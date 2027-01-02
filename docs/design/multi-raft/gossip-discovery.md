@@ -73,8 +73,8 @@ sequenceDiagram
 ```
 
 Targeted polling skips remote views matching the exact authorized boot and storage identity.
-Local supersession checks continue. A new boot, failed dial or stale route triggers direct lookup.
-Restart preserves voter identity. Delayed messages cannot restore old endpoints. D probes C without a Raft session.
+Read the local process view on each scheduled check. An exact match to the installed startup view skips the separate pin read and grants no authority.
+Changed views, new boots and explicit lookups require both pin and view. Restart preserves voter identity.
 
 ## Join and bootstrap
 
