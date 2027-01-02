@@ -70,7 +70,7 @@ class Workspace(unittest.TestCase):
 
         def run(binary, kernel, disk, info, output, root, case, script, *, workspace):
             self.assertEqual(workspace, case == "container")
-            self.assertEqual("-fuse-ld=lld" in script, workspace)
+            self.assertEqual("-fuse-ld=lld -Wl,--threads=1,-O0" in script, workspace)
             self.assertEqual("ip link set lo up" in script, workspace)
             self.assertTrue((root / "cache").is_dir())
             self.assertIn("--offline", script)

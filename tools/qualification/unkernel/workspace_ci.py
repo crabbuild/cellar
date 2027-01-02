@@ -41,8 +41,8 @@ sed -n 's|^{"reason":"compiler-artifact".*"manifest_path":"/opt/src/\([^"]*\)/Ca
 sort -u /tmp/paths
 """
 # GNU ld can exceed 2 GiB just linking the default container tests.
-# Select the pinned Rust toolchain's single-threaded LLD for this guest
-# only, without changing Cargo flags or invalidating unrelated artifacts.
+# LLD's merge-section pass can also fault in this guest. Use single-threaded
+# LLD at -O0 only for this link, leaving rustc and cached artifacts unchanged.
 CONTAINER = r"""
 # Remote-controller TLS tests bind 127.0.0.1. Do not attach a network device.
 /run/kw-lower/bin/busybox ip link set lo up
@@ -51,7 +51,7 @@ test -x "$GCC_LD/ld.lld"
 mkdir /tmp/toolchain
 cat > /tmp/toolchain/cc <<'CC'
 #!/bin/sh
-exec /usr/bin/cc -B"$GCC_LD/" -fuse-ld=lld -Wl,--threads=1 "$@"
+exec /usr/bin/cc -B"$GCC_LD/" -fuse-ld=lld -Wl,--threads=1,-O0 "$@"
 CC
 chmod 755 /tmp/toolchain/cc
 export PATH=/tmp/toolchain:$PATH
