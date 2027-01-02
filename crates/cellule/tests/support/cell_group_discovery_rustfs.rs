@@ -3,7 +3,7 @@
 //! Count HTTP requests at the S3 client boundary for the entire mixed fleet.
 //! The managed fixture, service publishers and ordinary lease workers all
 //! use this one meter. No application probes run in the idle interval.
-use super::super::{rustfs::StoreConfig, RaftDiscoveryMode, SeededCells};
+use super::super::{process_fleet::Workers, rustfs::StoreConfig, RaftDiscoveryMode, SeededCells};
 use super::{asyncrt, mono_ms, sleep, ApplicationProbe, AssignmentLoad, Monitor};
 use anyhow::{ensure, Context, Result};
 use cellule::bucket::{Bucket, StorageBackend};
@@ -19,7 +19,9 @@ use object_store::{
     ClientOptions, ObjectStore, RetryConfig,
 };
 use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -30,10 +32,10 @@ const SECONDS: usize = 30;
 
 type Backing = (Arc<dyn ObjectStore>, Arc<dyn ObjectStore>, (Bucket, Bucket));
 
-#[derive(Default, Debug, serde::Serialize)]
+#[derive(Default, Debug, Serialize, Deserialize)]
 struct Counts {
-    attempts: BTreeMap<&'static str, BTreeMap<&'static str, usize>>,
-    read_detail: BTreeMap<&'static str, BTreeMap<&'static str, usize>>,
+    attempts: BTreeMap<String, BTreeMap<String, usize>>,
+    read_detail: BTreeMap<String, BTreeMap<String, usize>>,
     statuses: BTreeMap<u16, usize>,
     pending: usize,
     cancelled: usize,
@@ -43,8 +45,95 @@ struct Counts {
 
 type Sample = Arc<Mutex<Counts>>;
 
+// All processes run on one kernel. Only the storage children journal
+// submission times. Parent cutoffs exclude the control pipe round trips.
+fn stamp() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("system clock")
+        .as_nanos() as u64
+}
+
+#[derive(Debug)]
+enum Active {
+    Local(Sample),
+    Journal(Vec<(u64, Sample)>),
+}
+
 #[derive(Clone, Debug, Default)]
-pub(in super::super) struct Meter(Arc<Mutex<Option<Sample>>>);
+pub(in super::super) struct Meter(Arc<Mutex<Option<Active>>>);
+
+#[derive(Serialize, Deserialize)]
+pub(in super::super) struct StorageSample {
+    pid: u32,
+    trust: u64,
+    leases: BTreeSet<String>,
+    counts: Counts,
+}
+
+impl Counts {
+    fn add(&mut self, other: Counts) {
+        for (target, source) in [
+            (&mut self.attempts, other.attempts),
+            (&mut self.read_detail, other.read_detail),
+        ] {
+            for (family, verbs) in source {
+                let entry = target.entry(family).or_default();
+                for (verb, n) in verbs {
+                    *entry.entry(verb).or_default() += n;
+                }
+            }
+        }
+        for (status, n) in other.statuses {
+            *self.statuses.entry(status).or_default() += n;
+        }
+        self.renewed.extend(other.renewed);
+        self.pending += other.pending;
+        self.cancelled += other.cancelled;
+    }
+}
+
+impl Meter {
+    pub(in super::super) fn arm(&self) -> Result<()> {
+        let mut active = self.0.lock();
+        ensure!(active.is_none());
+        *active = Some(Active::Journal(Vec::new()));
+        Ok(())
+    }
+
+    pub(in super::super) async fn collect(
+        &self,
+        start: u64,
+        end: u64,
+        trust: u64,
+    ) -> Result<StorageSample> {
+        let Some(Active::Journal(events)) = self.0.lock().take() else {
+            anyhow::bail!("missing worker journal")
+        };
+        let mut counts = Counts::default();
+        let deadline = mono_ms() + 6000;
+        for (time, sample) in events {
+            if !(start..end).contains(&time) {
+                continue;
+            }
+            while Arc::strong_count(&sample) > 1 && mono_ms() < deadline {
+                sleep(Duration::from_millis(5)).await;
+            }
+            counts.add(
+                Arc::into_inner(sample)
+                    .context("worker HTTP still running")?
+                    .into_inner(),
+            );
+        }
+        ensure!(counts.pending == 0);
+        Ok(StorageSample {
+            pid: std::process::id(),
+            trust,
+            leases: std::mem::take(&mut counts.renewed),
+            counts,
+        })
+    }
+}
 
 #[derive(Debug)]
 struct Client {
@@ -147,14 +236,23 @@ impl Drop for Pending {
 #[async_trait::async_trait]
 impl HttpService for Client {
     async fn call(&self, req: HttpRequest) -> Result<HttpResponse, HttpError> {
-        let sample = self.meter.0.lock().clone();
+        let sample = match self.meter.0.lock().as_mut() {
+            Some(Active::Local(sample)) => Some(sample.clone()),
+            Some(Active::Journal(events)) => {
+                let sample = Sample::default();
+                events.push((stamp(), sample.clone()));
+                Some(sample)
+            }
+            None => None,
+        };
         let Some(counts) = sample else {
             return self.inner.execute(req).await;
         };
         let key = req.uri().path();
         let family = family(key);
         let verb = method(&req);
-        let lease = (family == "lease" && verb == "PUT").then(|| key.to_owned());
+        let lease = (family == "lease" && verb == "PUT")
+            .then(|| hex::encode(Sha256::digest(key.as_bytes())));
         {
             let mut c = counts.lock();
             c.pending += 1;
@@ -162,15 +260,15 @@ impl HttpService for Client {
                 && matches!(verb, "GET" | "HEAD" | "LIST")
             {
                 *c.read_detail
-                    .entry(family)
+                    .entry(family.into())
                     .or_default()
-                    .entry(read_detail(key))
+                    .entry(read_detail(key).into())
                     .or_default() += 1;
             }
             *c.attempts
-                .entry(family)
+                .entry(family.into())
                 .or_default()
-                .entry(verb)
+                .entry(verb.into())
                 .or_default() += 1;
         }
         let mut pending = Pending(Some(counts.clone()));
@@ -190,17 +288,29 @@ impl HttpService for Client {
 pub(in super::super) struct Window {
     name: &'static str,
     start: u64,
+    pub(in super::super) since: u64,
     meter: Meter,
 }
 
 impl Window {
-    pub(in super::super) async fn finish(self, mut workload: serde_json::Value) -> Result<()> {
+    pub(in super::super) async fn finish(self, workload: serde_json::Value) -> Result<()> {
+        self.complete(workload, None).await
+    }
+
+    pub(in super::super) async fn complete(
+        self,
+        mut workload: serde_json::Value,
+        workers: Option<&Workers>,
+    ) -> Result<()> {
         workload["archive_interval_ms"] = json!(if production_archive()? {
             cellule::raft::hosting::CellGroupArchiveLimits::default().background_interval_ms
         } else {
             100
         });
-        let sample = self.meter.0.lock().take().context("missing S3 sample")?;
+        let Some(Active::Local(sample)) = self.meter.0.lock().take() else {
+            anyhow::bail!("missing S3 sample")
+        };
+        let end = stamp();
         let elapsed_ms = mono_ms() - self.start;
         let deadline = mono_ms() + 6000;
         // Wait for every charged attempt to finish recording, never include
@@ -208,16 +318,42 @@ impl Window {
         while Arc::strong_count(&sample) != 1 && mono_ms() < deadline {
             sleep(Duration::from_millis(5)).await;
         }
-        let c = sample.lock();
+        let mut c = Arc::into_inner(sample)
+            .context("pending HTTP")?
+            .into_inner();
+        let coordinator = workers.map(|_| json!(&c));
+        let mut storage = Vec::new();
+        if let Some(workers) = workers {
+            ensure!(
+                (end - self.since).abs_diff(elapsed_ms * 1_000_000) < 10_000_000,
+                "wall clock stepped"
+            );
+            let mut trust = 0;
+            let mut pids = BTreeSet::new();
+            for sample in workers.collect(self.since, end).await? {
+                ensure!(pids.insert(sample.pid) && sample.pid != std::process::id());
+                if self.name != "repair" {
+                    ensure!(sample.trust > 0 && sample.leases.len() == 1);
+                }
+                trust += sample.trust;
+                storage.push(json!({"pid":sample.pid,"trust_reads":sample.trust,"leases":sample.leases.len(),"http":sample.counts}));
+                c.renewed.extend(sample.leases);
+                c.add(sample.counts);
+            }
+            ensure!(pids.len() == 4);
+            if self.name != "repair" {
+                workload["managed_trust_reads"] = json!(trust);
+            }
+        }
         let renewed = c.renewed.len();
         eprintln!(
             "verified fleet S3 {}",
             json!({
-                "window":self.name,"elapsed_ms":elapsed_ms,"http":&*c,
+                "window":self.name,"elapsed_ms":elapsed_ms,"http":c, "storage":storage, "coordinator_http":coordinator,
                 "leases_renewed":renewed,"workload":workload,
             })
         );
-        ensure!(c.pending == 0 && Arc::strong_count(&sample) == 1);
+        ensure!(c.pending == 0);
         ensure!(c
             .statuses
             .keys()
@@ -287,11 +423,12 @@ impl Meter {
         eprintln!("all-paths start {name}");
         let mut current = self.0.lock();
         assert!(current.is_none());
-        *current = Some(Arc::default());
+        *current = Some(Active::Local(Arc::default()));
         Window {
             meter: self.clone(),
             name,
             start: mono_ms(),
+            since: stamp(),
         }
     }
 
@@ -300,10 +437,19 @@ impl Meter {
         load: &AssignmentLoad,
         monitors: &[Monitor],
         revision: u64,
-        host: &RaftCells,
-        seeds: &[SeededCells],
+        storage: Storage<'_>,
     ) -> Result<()> {
-        ensure!(load.targets.len() == 996 && monitors.len() == 1000 && seeds.len() == 2);
+        let workers = match storage {
+            Storage::Local(_, seeds) => {
+                ensure!(seeds.len() == 2 && monitors.len() == 1000);
+                None
+            }
+            Storage::Independent(workers) => {
+                ensure!(monitors.len() == 996);
+                Some(workers)
+            }
+        };
+        ensure!(load.targets.len() == 996);
         let rate = match std::env::var("CELLULE_BENCH_ASSIGNMENTS_PER_SEC") {
             Ok(value) => value.parse::<usize>()?,
             Err(std::env::VarError::NotPresent) => 100,
@@ -313,6 +459,9 @@ impl Meter {
         for name in ["idle", "hot", "uniform"] {
             sleep(Duration::from_secs(5)).await;
             check(monitors, revision)?;
+            if let Some(workers) = workers {
+                workers.arm(revision).await?;
+            }
             let before = load.catalog.object_traffic().activity;
             let window = self.begin(name);
             let mut workload = if name == "idle" {
@@ -321,10 +470,17 @@ impl Meter {
             } else {
                 let (calls, writes) = futures_util::join!(
                     assignments(load, name == "hot", rate, window.start),
-                    commands(host, seeds, name == "hot", window.start)
+                    async {
+                        match storage {
+                            Storage::Local(host, seeds) => {
+                                commands(host, seeds, name == "hot", window.start).await
+                            }
+                            Storage::Independent(workers) => workers.commands(name == "hot").await,
+                        }
+                    }
                 );
                 if calls.is_err() || writes.is_err() {
-                    if let Some(sample) = self.0.lock().take() {
+                    if let Some(Active::Local(sample)) = self.0.lock().take() {
                         eprintln!(
                             "incomplete fleet S3 {name} {}",
                             serde_json::to_string(&*sample.lock())?
@@ -348,15 +504,21 @@ impl Meter {
                 "resolve": phases[0], "confirm": phases[1], "admit": phases[2],
             });
             workload["managed_trust_reads"] = json!(trust);
-            window.finish(workload).await?;
-            ensure!(trust > 0, "no independent trust polls");
+            window.complete(workload, workers).await?;
+            ensure!(workers.is_some() || trust > 0, "no independent trust polls");
             check(monitors, revision)?;
         }
         Ok(())
     }
 }
 
-fn check(monitors: &[Monitor], revision: u64) -> Result<()> {
+#[derive(Clone, Copy)]
+pub(in super::super) enum Storage<'a> {
+    Local(&'a RaftCells, &'a [SeededCells]),
+    Independent(&'a Workers),
+}
+
+pub(in super::super) fn check(monitors: &[Monitor], revision: u64) -> Result<()> {
     for owner in monitors {
         let page = owner.page(None, 1)?.context("missing owner")?;
         ensure!(
@@ -424,7 +586,12 @@ async fn assignments(
     }))
 }
 
-async fn commands(host: &RaftCells, seeds: &[SeededCells], hot: bool, start: u64) -> Result<usize> {
+pub(in super::super) async fn commands(
+    host: &RaftCells,
+    seeds: &[SeededCells],
+    hot: bool,
+    start: u64,
+) -> Result<usize> {
     let mut total = 0;
     // Each even-length window restores the initial value before the existing
     // receipt and post-repair image checks. Use independent client IDs.

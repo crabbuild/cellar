@@ -277,7 +277,23 @@ impl Fixture {
                     .await?,
             );
         }
-        let declaration = declarations[0].clone();
+        let fixture = Self::configured(domain, store, catalog, application, declarations)?;
+        let cut = fixture.catalog.read(TIMEOUT).await?;
+        fixture
+            .catalog
+            .register_node(&cut, &request(2, cut.revision()), &fixture.spec, TIMEOUT)
+            .await?;
+        Ok(fixture)
+    }
+
+    pub fn configured(
+        domain: Arc<ExecutionDomain>,
+        store: Arc<fault::Store>,
+        catalog: FleetCatalog,
+        application: Arc<dyn Application>,
+        declarations: Vec<RaftNamespaceRegistration>,
+    ) -> Result<Self> {
+        let declaration = declarations.first().context("primary declaration")?.clone();
         let spec = FleetNodeSpec {
             node: NodeId::new([4; 16])?,
             disk: DiskLineage::new([14; 16])?,
@@ -287,10 +303,6 @@ impl Fixture {
             capability_digest: RaftManagedHostOptions::capability_digest(&declarations)?,
             storage_instance: None,
         };
-        let cut = catalog.read(TIMEOUT).await?;
-        catalog
-            .register_node(&cut, &request(2, cut.revision()), &spec, TIMEOUT)
-            .await?;
         Ok(Self {
             discovery: None,
             rotation: Default::default(),

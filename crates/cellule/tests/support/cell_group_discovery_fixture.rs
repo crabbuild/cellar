@@ -22,7 +22,7 @@ use cluster::*;
 #[path = "cell_group_archive_verifier.rs"]
 mod archive_verifier;
 #[path = "cell_group_managed_fixture_archive.rs"]
-mod archives;
+pub(super) mod archives;
 #[path = "cell_group_managed_fixture_movement.rs"]
 pub(super) mod movement;
 #[path = "cell_group_managed_fixture_seed_failure.rs"]

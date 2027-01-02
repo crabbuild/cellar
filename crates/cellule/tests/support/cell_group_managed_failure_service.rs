@@ -32,19 +32,29 @@ impl Drop for Callback {
     }
 }
 
-pub(super) struct Platform {
+pub(super) trait Joined: Send + Sync + 'static {
+    fn joined(&self, boot: &FleetBootBinding) -> bool;
+}
+
+impl Joined for RaftCells {
+    fn joined(&self, _: &FleetBootBinding) -> bool {
+        RaftCellsOperator::new(self).is_closed()
+    }
+}
+
+pub(super) struct Platform<S = RaftCells> {
     pub(super) cross_zone: bool,
     pub(super) catalog: FleetCatalog,
     pub(super) directories: Vec<RangeDirectory>,
     pub(super) boot: FleetBootBinding,
-    pub(super) stopped: RaftCells,
+    pub(super) stopped: S,
     pub(super) hold: AtomicBool,
     pub(super) active: Arc<AtomicUsize>,
     pub(super) entered: tokio::sync::Notify,
     pub(super) contexts: Mutex<Vec<FleetFailureRecoveryContext>>,
 }
 
-impl FleetFailureRecoveryPlatform for Platform {
+impl<S: Joined> FleetFailureRecoveryPlatform for Platform<S> {
     fn require_cross_zone_witness(&self) -> bool {
         self.cross_zone
     }
@@ -62,7 +72,7 @@ impl FleetFailureRecoveryPlatform for Platform {
         timeout: Duration,
     ) -> Pin<Box<dyn Future<Output = CatalogResult<FleetIsolationAttestation>> + Send + 'a>> {
         Box::pin(async move {
-            if context.boot() != &self.boot || !RaftCellsOperator::new(&self.stopped).is_closed() {
+            if context.boot() != &self.boot || !self.stopped.joined(&self.boot) {
                 return Err(FleetCatalogError::Invalid(
                     "fixture isolation boot not joined",
                 ));
@@ -99,8 +109,31 @@ impl FleetFailureRecoveryPlatform for Platform {
     }
 }
 
-pub(super) struct Inputs {
-    pub(super) hosts: Vec<RaftCells>,
+#[async_trait::async_trait]
+pub(super) trait Resources: Sync + Send + 'static {
+    fn node(&self) -> NodeId;
+
+    async fn sample(&self, timeout: Duration) -> CatalogResult<(FleetResourceAttestation, u64)>;
+}
+
+#[async_trait::async_trait]
+impl Resources for RaftCells {
+    fn node(&self) -> NodeId {
+        RaftCellsOperator::new(self).identity().node
+    }
+
+    async fn sample(&self, timeout: Duration) -> CatalogResult<(FleetResourceAttestation, u64)> {
+        let view = RaftCellsOperator::new(self)
+            .observe_node(timeout)
+            .await
+            .map_err(|_| FleetCatalogError::Unconfirmed)?;
+        let bytes = view.node.profile.bytes_per_group;
+        Ok((occupancy(view)?, bytes))
+    }
+}
+
+pub(super) struct Inputs<H = RaftCells> {
+    pub(super) hosts: Vec<H>,
     pub(super) directories: Vec<RangeDirectory>,
     pub(super) histories: Vec<GroupHistory>,
     pub(super) failed: FleetBootBinding,
@@ -124,7 +157,7 @@ pub(super) fn occupancy(view: RaftHostObservation) -> CatalogResult<FleetResourc
     })
 }
 
-impl FleetIsolatedRepairEvidence for Inputs {
+impl<H: Resources> FleetIsolatedRepairEvidence for Inputs<H> {
     fn refresh<'a>(
         &'a self,
         context: &'a FleetIsolatedRepairContext,
@@ -141,13 +174,10 @@ impl FleetIsolatedRepairEvidence for Inputs {
             let mut nodes = Vec::new();
             let mut bytes = 0;
             for host in &self.hosts {
-                let view = RaftCellsOperator::new(host)
-                    .observe_node(timeout)
-                    .await
-                    .map_err(|_| FleetCatalogError::Unconfirmed)?;
-                bytes = bytes.max(view.node.profile.bytes_per_group);
+                let (attestation, profile_bytes) = host.sample(timeout).await?;
+                bytes = bytes.max(profile_bytes);
                 nodes.push(FleetTopologyNodeResources {
-                    attestation: occupancy(view)?,
+                    attestation,
                     reserve: FleetResourceBounds {
                         engine_slots: 0,
                         durable_bytes: 0,
@@ -179,7 +209,7 @@ impl FleetIsolatedRepairEvidence for Inputs {
     }
 }
 
-impl FleetMovementEvidence for Inputs {
+impl<H: Resources> FleetMovementEvidence for Inputs<H> {
     fn refresh<'a>(
         &'a self,
         movement: &'a FleetPendingMovement,
@@ -198,18 +228,11 @@ impl FleetMovementEvidence for Inputs {
             let host = self
                 .hosts
                 .iter()
-                .find(|host| {
-                    RaftCellsOperator::new(host).identity().node == movement.plan.replacement.node
-                })
+                .find(|host| host.node() == movement.plan.replacement.node)
                 .ok_or(FleetCatalogError::InventoryIncomplete)?;
             Ok(FleetMovementExecutionRequest {
                 reservation: movement.reservation,
-                attestation: occupancy(
-                    RaftCellsOperator::new(host)
-                        .observe_node(timeout)
-                        .await
-                        .map_err(|_| FleetCatalogError::Unconfirmed)?,
-                )?,
+                attestation: host.sample(timeout).await?.0,
                 from_s3: true,
             })
         })
@@ -228,7 +251,7 @@ fn options() -> FleetMovementServiceOptions {
 pub(super) async fn start(
     catalog: &FleetCatalog,
     observer: &RaftCells,
-    inputs: &Arc<Inputs>,
+    inputs: &Arc<Inputs<impl Resources>>,
     platform: &Arc<impl FleetFailureRecoveryPlatform + 'static>,
     verifier: &FleetGroupArchiveVerifier,
 ) -> Result<FleetMovementService> {

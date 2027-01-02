@@ -147,9 +147,9 @@ fallback. Never replay a mutation whose outcome is unknown.
 | Storage hosts | Verified active peer set and paged controller inventory | Storage admission authorizes placement evaluation |
 | Raft groups | Local replicas, replication load and concurrent movement | A new group on existing hosts creates no new gossip participants |
 
-The single-process [mixed benchmark](../../tools/multi-raft/full_fleet.py) runs 996 services, four hosts and two three-voter groups.
-Qualify [1,000 storage hosts](multi-raft/fleet-scale.md#scope-and-sizing) separately. Check idle and loaded reads with
-`--idle-reads-under 100 --assignment-reads-per-thousand-under 50`. Use `--production-archive` for the default 10-second interval instead of 100 ms.
+The [mixed benchmark](../../tools/multi-raft/full_fleet.py) runs 996 services, four storage hosts and two RF3 groups.
+Use `--storage-processes 4` for separate host processes on one machine and `--production-archive` for the default 10-second interval.
+Apply `--idle-reads-under 100 --assignment-reads-per-thousand-under 50`. Qualify [1,000 storage hosts](multi-raft/fleet-scale.md#scope-and-sizing) separately.
 
 [Granted reads](discovery-contracts.md) share one catalog family and execution domain. Budget refreshes per independent reader domain.
 

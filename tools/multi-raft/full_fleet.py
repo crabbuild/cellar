@@ -8,6 +8,7 @@ as --binary. Use a new --output directory outside the repository for each run.
 HTTP counts include background requests, misses and conditional failures.
 Each serial admission ends at its first verified application response. At
 --rate 1000, 100 callers send hot bursts of 20 or evenly spaced uniform calls.
+Use --storage-processes 4 for one child per storage host on the local kernel.
 Use --idle-reads-under 100 and --assignment-reads-per-thousand-under 50 to
 enforce fleet and application budgets independently after all windows.
 """
@@ -116,11 +117,67 @@ def rates(sample, rate, production_archive=False):
     })
 
 
-def verify(output, rate, production_archive=False):
+PIDS = "verified storage PIDs "
+
+
+def verify_storage(output, rows, storage_processes):
+    process_sets = [json.loads(s[len(PIDS):]) for s in output.splitlines() if s.startswith(PIDS)]
+    if not storage_processes:
+        if process_sets or any(r.get("storage") or r.get("coordinator_http") for r in rows):
+            raise ValueError("Unexpected independent processes")
+        return
+    if len(process_sets) != 1 or storage_processes != 4:
+        raise ValueError("Missing or duplicate storage process evidence")
+    owners = process_sets[0]
+    identities = [owners["coordinator"], *owners["storage"]]
+    if (len(identities) != 5 or any(type(pid) is not int or pid < 1 for pid in identities)
+            or len(set(identities)) != 5):
+        raise ValueError("Expected a coordinator and four distinct storage processes")
+    for row in rows:
+        workers = row.get("storage", [])
+        if len(workers) != 4 or {w["pid"] for w in workers} != set(owners["storage"]):
+            raise ValueError("Missing or duplicate storage worker")
+        if row["window"] != "repair":
+            for w in workers:
+                methods = w["http"]["attempts"]
+                if (w["leases"] != 1 or type(w["trust_reads"]) is not int or w["trust_reads"] < 1
+                        or any(methods.get(family, {}).get(verb, 0) < 1 for family, verb in (
+                            ("lease", "PUT"), ("fleet_head", "GET"), ("node_directory", "GET")))):
+                    raise ValueError("Worker missing lease, managed trust or node directory traffic")
+            if row["workload"]["managed_trust_reads"] != sum(w["trust_reads"] for w in workers):
+                raise ValueError("Managed trust counters disagree")
+        combined = collections.Counter()
+        for part in [row["coordinator_http"], *(w["http"] for w in workers)]:
+            counts = http_counts(part)
+            if (part["pending"] or sum(sum(v.values()) for v in part["attempts"].values())
+                    != sum(part["statuses"].values()) + part["cancelled"]):
+                raise ValueError("Unaccounted process HTTP traffic")
+            combined.update(counts)
+        if combined != http_counts(row["http"]):
+            raise ValueError("Process traffic does not reconcile with the fleet")
+    return owners
+
+
+def http_counts(http):
+    counters = {}
+    for kind in ("attempts", "read_detail"):
+        for family, verbs in http[kind].items():
+            for verb, count in verbs.items():
+                counters[(kind, family, verb)] = count
+    for status, count in http["statuses"].items():
+        counters[("status", status)] = count
+    counters["cancelled"] = http["cancelled"]
+    if any(type(n) is not int or n < 0 for n in counters.values()):
+        raise ValueError("Invalid process counters")
+    return collections.Counter(counters)
+
+
+def verify(output, rate, production_archive=False, storage_processes=0):
     rows = [rates(json.loads(s[len(WINDOW):]), rate, production_archive)
             for s in output.splitlines() if s.startswith(WINDOW)]
     if [r["window"] for r in rows] != ["idle", "hot", "uniform", "repair"]:
         raise ValueError("Missing, duplicate or misplaced S3 window")
+    verify_storage(output, rows, storage_processes)
     for proof in ("verified 996 service-only publications outside the managed roster",
                   "verified automatic heartbeat takeover shards=32 epoch=2",
                   "verified automatic heartbeat takeover shards=32 epoch=3",
@@ -153,7 +210,7 @@ def address():
         return "127.0.0.1:" + str(sock.getsockname()[1])
 
 
-def run(binary, out, rate, work, version_all=False, production_archive=False):
+def run(binary, out, rate, work, version_all=False, production_archive=False, storage_processes=0):
     addr = address()
     endpoint = "http://" + addr
     bucket = "cellule-all-paths-" + secrets.token_hex(8)
@@ -185,6 +242,8 @@ def run(binary, out, rate, work, version_all=False, production_archive=False):
                    CELLULE_BENCH_VERSIONED_BUCKET=history_bucket,
                    CELLULE_BENCH_PRODUCTION_ARCHIVE=str(production_archive).lower(),
                    CELLULE_BENCH_ASSIGNMENTS_PER_SEC=str(rate))
+        if storage_processes:
+            env["CELLULE_BENCH_STORAGE_PROCESSES"] = str(storage_processes)
         start = time.monotonic()
         with trial_clock.observe() as clock, (work / "events").open("w+") as events:
             result = subprocess.run(
@@ -206,7 +265,7 @@ def run(binary, out, rate, work, version_all=False, production_archive=False):
         trial_clock.verify(clock)
         if server.poll() is not None:
             raise RuntimeError("Private store lost during trial")
-        rows = verify(trace, rate, production_archive)
+        rows = verify(trace, rate, production_archive, storage_processes)
         # The independent version inventory is outside all timed windows.
         base = prefix + "/full-fleet/materialized/tenant/hosts/raft/" + "01" * 16 + "/fleet/"
         history = store_probe.version_inventory(endpoint, history_bucket, access, secret, base + "availability-batches/")
@@ -221,6 +280,8 @@ def run(binary, out, rate, work, version_all=False, production_archive=False):
         report = dict(binary_sha256=digest, version_all=version_all, backend=subprocess.check_output(
             ["rustfs", "--version"], text=True).splitlines()[0], checks=checks, history=history,
             clock=clock, seconds=elapsed, registration=joins, samples=rows)
+        if storage_processes:
+            report["processes"] = verify_storage(trace, rows, storage_processes)
         (out / "report.json").write_text(json.dumps(report, indent=2) + "\n")
         print("Serial registration through first verified response", joins)
         for row in rows:
@@ -246,6 +307,8 @@ def main():
                         help="exclusive limit on combined resolve, confirm and admit reads per 1000 assignments")
     parser.add_argument("--production-archive", action="store_true",
                         help="use the default 10 s background archive interval instead of the 100 ms stress fixture")
+    parser.add_argument("--storage-processes", type=int, choices=(4,), default=0,
+                        help="launch four independent storage processes alongside the service coordinator")
     parser.add_argument("--version-all", action="store_true",
                         help="retain versions for every storage path in one bucket")
     args = parser.parse_args()
@@ -260,7 +323,8 @@ def main():
     out = args.output.resolve()
     out.mkdir()
     with tempfile.TemporaryDirectory(prefix="store-", dir=out) as work:
-        rows = run(args.binary.resolve(strict=True), out, args.rate, Path(work), args.version_all, args.production_archive)
+        rows = run(args.binary.resolve(strict=True), out, args.rate, Path(work), args.version_all,
+                   args.production_archive, args.storage_processes)
     if args.idle_reads_under is not None:
         check_idle_budget(rows[0], args.idle_reads_under)
     if limit is not None:
