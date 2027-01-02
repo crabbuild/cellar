@@ -38,6 +38,13 @@ pub struct RaftDiscoveryRollout {
     pub leaves_ready: usize,
     pub retired: usize,
     pub paused_for_disruption: bool,
+    /// Recent authenticated traffic for a local managed root retirement.
+    /// Absent when this observer cannot evaluate or does not need the check.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub managed_inbound_recent: Option<bool>,
+    /// An authenticated outbound receipt cannot substitute for inbound traffic.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub managed_outbound_recent: Option<bool>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -78,7 +85,7 @@ pub struct RaftDiscoveryPage {
     pub dropped_frames: u64,
     /// Announcements admitted to the dial pool, including supplemental samples.
     pub feed_requests: u64,
-    /// Subset of feed_requests sent by a renewed owner during catch-up.
+    /// Subset of feed_requests for renewal catch-up or mixed issuer rollout.
     pub renewal_samples: u64,
     /// Direct announcements to missing peers by connected large-partition owners.
     pub missing_requests: u64,
@@ -194,7 +201,7 @@ struct State {
     suspects: Roster,
     last: Option<u64>,
     incoming: Option<(Peer, u64)>,
-    outgoing: Option<(Peer, u64)>,
+    managed: rollout::ManagedTraffic,
     rejected: u64,
     failures: RaftDiscoveryConnectionFailures,
     dropped: u64,
@@ -559,7 +566,7 @@ impl Monitor {
             s.suspects.clear();
             s.last = None;
             s.incoming = None;
-            s.outgoing = None;
+            s.managed = rollout::ManagedTraffic::default();
         }
     }
 
@@ -594,46 +601,15 @@ impl Monitor {
         let mut s = self.0.lock();
         s.last = Some(now);
         s.incoming = Some((peer, now));
+        s.managed.inbound(peer, now);
     }
 
     pub(super) fn sent(&self, peer: Peer, now: u64) {
-        self.0.lock().outgoing = Some((peer, now));
+        self.0.lock().managed.outbound(peer, now);
     }
 
-    pub(super) fn exchanged(
-        &self,
-        trust: &crate::raft::fleet_catalog::FleetTrustSnapshot,
-        now: u64,
-    ) -> bool {
-        let (local, directions) = {
-            let s = self.0.lock();
-            let Some(source) = &s.source else {
-                return false;
-            };
-            (source.local, [s.incoming, s.outgoing])
-        };
-        let Some(observer) = trust.node(local) else {
-            return false;
-        };
-        directions.into_iter().all(|entry| {
-            let Some((peer, at)) = entry else {
-                return false;
-            };
-            let Some(host) = trust.node(peer.node) else {
-                return false;
-            };
-            host.discovery_partition() == observer.discovery_partition()
-                && host.permits_transport()
-                && now.checked_sub(at).is_some_and(|age| age <= 30_000)
-                && trust.discovery_for(host).is_some_and(|(generation, ad)| {
-                    !trust.revoked(ad.certificate)
-                        && host
-                            .boot_binding()
-                            .ok()
-                            .and_then(|b| Peer::from_binding(&b, generation).ok())
-                            == Some(peer)
-                })
-        })
+    pub(super) fn managed_traffic(&self) -> rollout::ManagedTraffic {
+        self.0.lock().managed.clone()
     }
 
     pub(super) fn rejected(&self) {
@@ -783,6 +759,8 @@ impl Monitor {
                 leaves_ready: 0,
                 retired: 0,
                 paused_for_disruption: trust.disruption_held,
+                managed_inbound_recent: None,
+                managed_outbound_recent: None,
             }),
             mode: s.mode,
             proposed_refreshes: s.proposed,
@@ -811,6 +789,11 @@ impl Monitor {
             next_cursor: None,
         };
         let observed = s.observed.clone();
+        let managed = (fresh
+            && trust.rollout.is_some()
+            && matches!(s.phase, "active" | "joining")
+            && s.mode != RaftDiscoveryMode::TargetedOnly)
+            .then(|| s.managed.clone());
         drop(s);
         let prefix = format!(
             "{}.{}.{}.",
@@ -855,6 +838,16 @@ impl Monitor {
                 status.overlap_ready += usize::from(stage >= TrustStage::Overlap);
                 status.leaves_ready += usize::from(stage >= TrustStage::Reissued);
                 status.retired += usize::from(stage == TrustStage::Final);
+                if let Some(traffic) = managed.as_ref().filter(|_| {
+                    host.node() == local
+                        && stage == TrustStage::Reissued
+                        && !trust.revoked(ad.certificate)
+                        && rollout::has_local_peer(&trust, local)
+                }) {
+                    let (incoming, outgoing) = traffic.directions(&trust, local, now);
+                    status.managed_inbound_recent = Some(incoming);
+                    status.managed_outbound_recent = Some(outgoing);
+                }
                 trust_stage = Some(stage.label().to_owned());
             }
             let revoked = trust.revoked(ad.certificate);
@@ -930,12 +923,13 @@ impl RaftDiscoveryPage {
             "Foca is suspended. Check targeted endpoint resolution and each quorum separately."
         } else if matches!(self.phase.as_str(), "renewing" | "stopped") {
             "Check certificate validity and generation admission. Continue targeted resolution."
-        } else if self
-            .rollout
-            .as_ref()
-            .is_some_and(|r| r.retired < r.participants)
-        {
-            "Check the trust rollout stage on each eligible boot before retiring old roots."
+        } else if let Some(r) = self.rollout.as_ref().filter(|r| r.retired < r.participants) {
+            match (r.managed_inbound_recent, r.managed_outbound_recent) {
+                (Some(false), Some(false)) => "Check both directions of managed peer traffic before retiring old roots. Service traffic cannot satisfy this check.",
+                (Some(false), Some(true)) => "Verify managed peers can reach this listener before retiring old roots.",
+                (Some(true), Some(false)) => "Verify outbound connections to managed peers before retiring old roots.",
+                _ => "Check the trust rollout stage on each eligible boot before retiring old roots.",
+            }
         } else if self.eligible_peers == 0 {
             "No other eligible discovery participants are enrolled in this partition."
         } else if self.exchange_age_ms.is_none_or(|age| age > 30_000) {

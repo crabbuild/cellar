@@ -399,6 +399,8 @@ export type RaftDiscovery = {
     leaves_ready: number
     retired: number
     paused_for_disruption: boolean
+    managed_inbound_recent?: boolean
+    managed_outbound_recent?: boolean
   } | null
   eligible_peers: number
   observed_peers: number

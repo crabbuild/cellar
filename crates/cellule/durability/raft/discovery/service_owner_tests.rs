@@ -19,6 +19,8 @@ use tokio::{net::TcpListener, sync::watch};
 
 const TIMEOUT: Duration = Duration::from_secs(15);
 
+#[path = "issuer_tests.rs"]
+mod issuer_tests;
 #[path = "service_watch_tests.rs"]
 mod watch_tests;
 

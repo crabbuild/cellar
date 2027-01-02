@@ -16,33 +16,175 @@ enum Step {
     Done(u64),
 }
 
+// A service-only exchange cannot retire a managed issuer or displace
+// evidence from a voter or standby. Retain a few distinct neighbors in each
+// direction so that a simultaneous peer rotation need not stall this one.
+#[derive(Clone, Default)]
+pub(super) struct ManagedTraffic {
+    inbound: Vec<(Peer, u64)>,
+    outbound: Vec<(Peer, u64)>,
+}
+
+impl ManagedTraffic {
+    pub(super) fn inbound(&mut self, peer: Peer, now: u64) {
+        Self::remember(&mut self.inbound, peer, now);
+    }
+
+    pub(super) fn outbound(&mut self, peer: Peer, now: u64) {
+        Self::remember(&mut self.outbound, peer, now);
+    }
+
+    fn remember(events: &mut Vec<(Peer, u64)>, peer: Peer, now: u64) {
+        if peer.service_only {
+            return;
+        }
+        events.retain(|(prior, _)| prior.node != peer.node);
+        if events.len() == 4 {
+            events.remove(0);
+        }
+        events.push((peer, now));
+    }
+
+    pub(super) fn exchanged(&self, trust: &FleetTrustSnapshot, local: NodeId, now: u64) -> bool {
+        self.directions(trust, local, now) == (true, true)
+    }
+
+    pub(super) fn directions(
+        &self,
+        trust: &FleetTrustSnapshot,
+        local: NodeId,
+        now: u64,
+    ) -> (bool, bool) {
+        let Some(observer) = trust.node(local) else {
+            return (false, false);
+        };
+        let current = |&(peer, at): &(Peer, u64)| {
+            let Some(host) = trust.node(peer.node) else {
+                return false;
+            };
+            peer.node != local
+                && host.discovery_partition() == observer.discovery_partition()
+                && host.permits_transport()
+                && now.checked_sub(at).is_some_and(|age| age <= 30_000)
+                && trust.discovery_for(host).is_some_and(|(generation, ad)| {
+                    !trust.revoked(ad.certificate)
+                        && host
+                            .boot_binding()
+                            .ok()
+                            .and_then(|boot| Peer::from_binding(&boot, generation).ok())
+                            == Some(peer)
+                })
+        };
+        (
+            self.inbound.iter().any(current),
+            self.outbound.iter().any(current),
+        )
+    }
+}
+
 pub(super) struct Prepared {
     pub(super) options: RaftFocaOptions,
-    // Only a final step without local peers can retire roots without
-    // exchange evidence. Recheck that premise at every publication cut.
-    pub(super) requires_singleton: bool,
+    // Retirements alone carry preflight evidence. A singleton must still
+    // be alone at the publishing cut if it has no matching exchanges.
+    pub(super) retirement: Option<ManagedTraffic>,
 }
 
 impl Prepared {
     fn install(options: RaftFocaOptions) -> Step {
         Step::Install(Box::new(Self {
             options,
-            requires_singleton: false,
+            retirement: None,
         }))
     }
 
-    pub(super) fn needs_exchange(&self, trust: &FleetTrustSnapshot, local: NodeId) -> bool {
-        self.requires_singleton && has_local_peer(trust, local)
+    pub(super) fn needs_exchange(
+        &self,
+        trust: &FleetTrustSnapshot,
+        local: NodeId,
+        now: u64,
+    ) -> bool {
+        self.retirement.as_ref().is_some_and(|traffic| {
+            !traffic.exchanged(trust, local, now) && has_local_peer(trust, local)
+        })
     }
 }
 
 // Count admitted boots, including a silent, suspended or denied peer. A
 // failure to observe a neighbor can never turn a partition into a singleton.
-fn has_local_peer(trust: &FleetTrustSnapshot, local: NodeId) -> bool {
+pub(super) fn has_local_peer(trust: &FleetTrustSnapshot, local: NodeId) -> bool {
     let partition = trust.partition_of(local);
     trust
         .participants()
         .any(|(id, _)| id != local && trust.partition_of(id) == partition)
+}
+
+// A partition may contain hundreds of service listeners and only two
+// managed hosts. Ordinary SWIM sampling need not connect those hosts
+// within the 30s retirement window. Walk just the managed ring while
+// any local host still needs to retire the old issuer.
+#[derive(Default)]
+pub(super) struct ManagedSamples {
+    next: u64,
+    offset: usize,
+}
+
+impl ManagedSamples {
+    pub(super) fn poll(
+        &mut self,
+        own: Peer,
+        now: u64,
+        trust: Option<&FleetTrustSnapshot>,
+        roster: &parking_lot::RwLock<Roster>,
+        rng: &mut impl rand::Rng,
+    ) -> Option<Peer> {
+        let trust = trust?;
+        let policy = trust.rollout.as_ref()?;
+        if own.service_only
+            || now < self.next
+            || trust.services.entries.is_empty()
+            || policy.floor != TrustStage::Reissued
+            || trust.disruption_held
+        {
+            return None;
+        }
+        self.next = now.saturating_add(rng.gen_range(3000..=5000));
+        let roster = roster.read();
+        // Hosts already on the final roots must still contact neighbors
+        // that need inbound evidence. Never sample a revoked destination.
+        if !roster
+            .values()
+            .filter(|peer| !peer.service_only)
+            .any(|peer| {
+                trust
+                    .node(peer.node)
+                    .and_then(|host| trust.discovery_for(host))
+                    .is_some_and(|(_, ad)| policy.stage(ad).ok() == Some(TrustStage::Reissued))
+            })
+        {
+            return None;
+        }
+        self.next_peer(own.node, &roster)
+    }
+
+    fn next_peer(&mut self, local: NodeId, roster: &Roster) -> Option<Peer> {
+        use std::ops::Bound::{Excluded, Unbounded};
+        let mut peers = roster
+            .range((Excluded(local), Unbounded))
+            .chain(roster.range(..local))
+            .map(|(_, peer)| *peer)
+            .filter(|peer| !peer.service_only);
+        let first = peers.next()?;
+        let chosen = if self.offset == 0 {
+            first
+        } else if let Some(next) = peers.nth(self.offset - 1) {
+            next
+        } else {
+            self.offset = 0;
+            first
+        };
+        self.offset += 1;
+        Some(chosen)
+    }
 }
 
 impl Service {
@@ -112,11 +254,6 @@ impl Service {
             }
             count += 1;
         }
-        let requires_singleton =
-            stage == TrustStage::Reissued && !self.monitor.exchanged(trust, asyncrt::mono_ms());
-        if requires_singleton && has_local_peer(trust, self.local) {
-            return Ok(Step::Wait);
-        }
         // Spread attempts over the roster, including hosts which are silent.
         // This is a pacing hint only. The catalog serializes all changes.
         if !slot(asyncrt::wall_ms().max(0) as u64, peers, count) {
@@ -128,10 +265,14 @@ impl Service {
             TrustStage::Reissued => request.options.clone(),
             TrustStage::Final => return Ok(Step::Done(generation.get())),
         };
-        Ok(Step::Install(Box::new(Prepared {
+        let prepared = Prepared {
             options: next,
-            requires_singleton,
-        })))
+            retirement: (stage == TrustStage::Reissued).then(|| self.monitor.managed_traffic()),
+        };
+        if prepared.needs_exchange(trust, self.local, asyncrt::mono_ms()) {
+            return Ok(Step::Wait);
+        }
+        Ok(Step::Install(Box::new(prepared)))
     }
 
     async fn prepare_rotation(
@@ -182,6 +323,18 @@ impl Service {
                     })
                     .await
                     .map_err(|_| anyhow::anyhow!("discovery preflight timeout"))??;
+                    // The previous owner can still exchange traffic until
+                    // we return. Recheck before consuming a renewal slot.
+                    if prepared.retirement.is_some() {
+                        let (checked, latest) = trust.borrow().clone();
+                        let now = asyncrt::mono_ms();
+                        if latest.disruption_held
+                            || !now.checked_sub(checked).is_some_and(|age| age < 5000)
+                            || prepared.needs_exchange(&latest, self.local, now)
+                        {
+                            continue;
+                        }
+                    }
                     return Ok(Step::Install(prepared));
                 }
                 done => return Ok(done),
@@ -234,4 +387,40 @@ fn one_thousand_participants_get_distinct_attempt_windows() {
         assert!(!slot(at + 200, index, 1000));
         assert!(slot(at + 200_000, index, 1000));
     }
+}
+
+#[test]
+fn mixed_rollout_samples_cover_only_managed_neighbors_without_hotspots() {
+    let mut roster = Roster::new();
+    for n in 1..=1000u128 {
+        let raw = n.to_be_bytes();
+        let peer = Peer {
+            node: NodeId::new(raw).unwrap(),
+            boot: ProposalId::new(raw).unwrap(),
+            process: ProcessGeneration::new(raw).unwrap(),
+            epoch: 1,
+            generation: NonZeroU64::MIN,
+            service_only: n % 100 != 0,
+        };
+        roster.insert(peer.node, peer);
+    }
+    let mut managed = roster
+        .values()
+        .filter(|p| !p.service_only)
+        .map(|peer| (peer.node, ManagedSamples::default()))
+        .collect::<BTreeMap<_, _>>();
+    let mut edges = std::collections::BTreeSet::new();
+    for _ in 1..managed.len() {
+        let mut destinations = std::collections::BTreeSet::new();
+        for (&local, sample) in &mut managed {
+            let target = sample.next_peer(local, &roster).unwrap();
+            assert!(!target.service_only && target.node != local);
+            assert!(edges.insert((local, target.node)));
+            assert!(destinations.insert(target.node));
+        }
+    }
+    assert_eq!(edges.len(), 90);
+    let (local, mut sample) = managed.pop_first().unwrap();
+    roster.retain(|node, peer| *node == local || peer.service_only);
+    assert!(sample.next_peer(local, &roster).is_none());
 }

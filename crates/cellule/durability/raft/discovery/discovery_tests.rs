@@ -569,10 +569,10 @@ async fn live_roster(full: bool) -> anyhow::Result<()> {
         let owner = &owners[0];
         let retirement = rollout::Prepared {
             options: owner.options.clone(),
-            requires_singleton: true,
+            retirement: Some(rollout::ManagedTraffic::default()),
         };
-        assert!(!retirement.needs_exchange(&before, owner.local));
-        assert!(retirement.needs_exchange(&patched, owner.local));
+        assert!(!retirement.needs_exchange(&before, owner.local, 0));
+        assert!(retirement.needs_exchange(&patched, owner.local, 0));
         let (tx, mut rx) = watch::channel((10, before.clone()));
         assert!(service::current_exchange(&rx, &before, 10, 5009)?);
         assert!(!service::current_exchange(&rx, &before, 10, 5010)?);
@@ -676,6 +676,47 @@ async fn live_roster(full: bool) -> anyhow::Result<()> {
         .advance_discovery(&trust, ad, &signer, || true, timeout)
         .await
         .is_err());
+    // A valid pair at entry can age out while the journal is prepared.
+    // The final guard must run before the actual conditional head write.
+    let evidence = Monitor::default();
+    let remote_host = trust.node(a.local).unwrap();
+    let remote_peer = Peer::from_host(remote_host, trust.discovery_for(remote_host).unwrap().0)?;
+    evidence.accepted(remote_peer, 5);
+    evidence.sent(remote_peer, 5);
+    let service = Peer {
+        service_only: true,
+        ..remote_peer
+    };
+    for n in 6..100 {
+        evidence.accepted(service, n);
+        evidence.sent(service, n);
+    }
+    let prepared = rollout::Prepared {
+        options: b.options.clone(),
+        retirement: Some(evidence.managed_traffic()),
+    };
+    evidence.phase("renewing");
+    assert!(!evidence.managed_traffic().exchanged(&trust, b.local, 100));
+    assert!(!prepared.needs_exchange(&trust, b.local, 30_005));
+    assert!(prepared.needs_exchange(&trust, b.local, 30_006));
+    assert!(prepared.needs_exchange(&trust, b.local, 4));
+    let checks = std::sync::atomic::AtomicU64::new(30_005);
+    assert!(matches!(
+        reader
+            .advance_discovery(
+                &trust,
+                ad,
+                &signer,
+                || {
+                    let now = checks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    prepared.needs_exchange(&trust, b.local, now)
+                },
+                timeout
+            )
+            .await,
+        Err(crate::raft::fleet_catalog::FleetCatalogError::Conflict)
+    ));
+    assert_eq!(checks.into_inner(), 30_007);
     assert_eq!(catalog.read(timeout).await?.revision(), trust.revision());
     let before_renewal = catalog.object_traffic();
     let revision = reader
@@ -710,6 +751,15 @@ async fn live_roster(full: bool) -> anyhow::Result<()> {
     ));
     let updated = reader.refresh(Some(&trust), timeout).await?;
     updated.check_successor(&trust)?;
+    // A new discovery generation on the very same boot invalidates the
+    // opposite observer's old proof, even before the deadline.
+    let prior_peer = Peer::from_host(&auth, trust.discovery_for(&auth).unwrap().0)?;
+    let observed = Monitor::default();
+    observed.accepted(prior_peer, 5);
+    observed.sent(prior_peer, 5);
+    let prior = observed.managed_traffic();
+    assert!(prior.exchanged(&trust, a.local, 6));
+    assert!(!prior.exchanged(&updated, a.local, 6));
     assert!(supervisor::resume_can_rebase(&trust, &updated, a.local));
     assert!(!supervisor::resume_can_rebase(&trust, &trust, a.local));
     assert!(!supervisor::resume_can_rebase(&trust, &updated, b.local));
@@ -828,10 +878,14 @@ async fn live_roster(full: bool) -> anyhow::Result<()> {
     probe.phase("active");
     let at = clock.mono_ms()?;
     probe.accepted(target, at);
-    assert!(!probe.exchanged(&trust, at));
+    assert!(!probe.managed_traffic().exchanged(&trust, b.local, at));
     probe.sent(target, at);
-    assert!(probe.exchanged(&trust, at + 30_000));
-    assert!(!probe.exchanged(&trust, at + 30_001));
+    assert!(probe
+        .managed_traffic()
+        .exchanged(&trust, b.local, at + 30_000));
+    assert!(!probe
+        .managed_traffic()
+        .exchanged(&trust, b.local, at + 30_001));
     probe.backoff(Some("dial_timeout"));
     let page = probe.page(None, 1)?.unwrap();
     assert_eq!(page.backoff_reason.as_deref(), Some("dial_timeout"));
@@ -1664,6 +1718,49 @@ async fn thousand_boot_catalog_rollout_verifies_all_generations() -> anyhow::Res
             trust = refreshed;
         }
         assert_eq!(trust.rollout.as_ref().unwrap().floor, stage);
+        let clock = domain.services().domain_token().unwrap();
+        let now = clock.mono_ms()?;
+        let (tx, view) = tokio::sync::watch::channel((now, trust.clone()));
+        let monitor = Monitor::default();
+        monitor.attach(peer(1).node, clock, view);
+        monitor.phase("active");
+        let directions = || -> anyhow::Result<_> {
+            let page = monitor.page(None, 1)?.unwrap();
+            let status = page.rollout.as_ref().unwrap();
+            Ok((
+                status.managed_inbound_recent,
+                status.managed_outbound_recent,
+            ))
+        };
+        if stage == TrustStage::Reissued {
+            let host = trust.node(peer(2).node).unwrap();
+            let managed = Peer::from_host(host, trust.discovery_for(host).unwrap().0)?;
+            let service = Peer {
+                service_only: true,
+                ..managed
+            };
+            monitor.accepted(service, now);
+            monitor.sent(service, now);
+            assert_eq!(directions()?, (Some(false), Some(false)));
+            monitor.accepted(managed, now);
+            assert_eq!(directions()?, (Some(true), Some(false)));
+            assert!(monitor
+                .page(None, 1)?
+                .unwrap()
+                .recommendation()
+                .contains("outbound"));
+            monitor.sent(managed, now);
+            assert_eq!(directions()?, (Some(true), Some(true)));
+            monitor.phase("renewing");
+            assert_eq!(directions()?, (None, None));
+            monitor.phase("active");
+            assert_eq!(directions()?, (Some(false), Some(false)));
+        } else {
+            assert_eq!(directions()?, (None, None));
+        }
+        drop(tx);
+        assert!(!monitor.page(None, 1)?.unwrap().fresh);
+        assert_eq!(directions()?, (None, None));
         let cold = hosts[999].0.trust_snapshot(timeout).await?;
         cold.check_successor(&trust)?;
         assert_eq!(cold.participants().count(), 1000);

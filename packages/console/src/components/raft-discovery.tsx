@@ -219,6 +219,19 @@ export function RaftDiscoveryPanel({ fleet }: { fleet: string }) {
                   {page.rollout.leaves_ready} verified new leaves and{" "}
                   {page.rollout.retired} retired old roots.
                 </p>
+                {page.fresh &&
+                  !expired &&
+                  page.rollout.managed_inbound_recent != null &&
+                  page.rollout.managed_outbound_recent != null && (
+                    <p>
+                      Managed traffic in the last 30 seconds · inbound{" "}
+                      {page.rollout.managed_inbound_recent ? "seen" : "missing"}{" "}
+                      · outbound{" "}
+                      {page.rollout.managed_outbound_recent
+                        ? "seen"
+                        : "missing"}
+                    </p>
+                  )}
                 <p className="text-xs break-all text-muted-foreground">
                   Operation {page.rollout.operation_id}
                 </p>

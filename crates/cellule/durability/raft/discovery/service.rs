@@ -522,6 +522,7 @@ impl Service {
         let mut seed = schedule.gen_range(0..usize::MAX);
         let mut rejoin = Rejoin::new(own, last, schedule.gen_range(0..usize::MAX));
         rejoin.next = rejoin.next.max(announce_after);
+        let mut rollout_samples = rollout::ManagedSamples::default();
         let mut announcements = AccumulatingRuntime::new();
         let mut samples = AccumulatingRuntime::new();
         loop {
@@ -643,11 +644,10 @@ impl Service {
                         &mut schedule,
                     )
                     .max(announce_after);
-                    roster_cut = cut;
-                } else if cut.catalog_cut().is_none() {
-                    // A signed Fleet renewal can advance the deadline alone.
-                    roster_cut = cut;
                 }
+                // A signed Fleet lease can advance the deadline alone.
+                // A remote service can advance the issuer barrier alone.
+                roster_cut = cut;
             }
             anyhow::ensure!(
                 roster_cut.live(now) && now.saturating_sub(checked) < 5000,
@@ -801,6 +801,21 @@ impl Service {
                     owner.num_members(),
                     &mut schedule,
                     |target| seeds.is_connected(target.node),
+                );
+                if let Some(peer) = target {
+                    owner.announce(peer, &mut samples)?;
+                }
+            }
+            // Use the optional sample budget, never the probe reserve.
+            // Read the latest verified policy even when only a remote
+            // service advanced the floor and local routes are unchanged.
+            if !shedding && !own.service_only && now >= announce_after {
+                let target = rollout_samples.poll(
+                    own,
+                    now,
+                    roster_cut.catalog_cut(),
+                    &roster,
+                    &mut schedule,
                 );
                 if let Some(peer) = target {
                     owner.announce(peer, &mut samples)?;

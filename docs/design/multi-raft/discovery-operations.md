@@ -172,14 +172,14 @@ for rate limits, active disruptions, conflicts and issuer outages.
 | --- | --- |
 | Original | The new identity passes a local handshake under the next roots |
 | Overlap | Every participating boot accepts both trust sets before switching leaves |
-| Reissued | Verify every participating leaf under the next roots alone. Require inbound and outbound traffic within 30 seconds from current local peers before withdrawing old roots |
+| Reissued | Verify every participating leaf under the next roots alone. Managed hosts require inbound and outbound traffic within 30 seconds from current managed peers in their partition before withdrawing old roots |
 | Final | Keep only the new roots. Confirm all current boots have reached this stage |
 
-A host alone in its catalog partition can rely on local TLS preflight.
-Silent, suspended and revoked peers count. If a peer joins before publication,
-the host spends another renewal on both roots and waits for traffic.
+- Only a sole managed host in a partition can rely on local preflight. Silent, suspended and revoked managed peers count. Service traffic cannot satisfy the managed check or erase its evidence.
+- During mixed reissue, managed hosts contact managed neighbors every 3–5 seconds within the optional dial budget. Services must clear their own issuer barrier.
+- Recheck up to four peers per direction for exact boots, generations, pins and freshness before publishing. If a newer revision proves another writer won and the local binding is unchanged, resume the same listener to gather fresh evidence. Otherwise reconcile the original journal. A further renewal may require both roots.
 
-Check `discovery members` for lagging boots. Resume with the same operation and leaf.
+For `CelluleDiscoveryRolloutTrafficMissing`, check `managed_inbound_recent` and `managed_outbound_recent` in `discovery diagnose`. Absent values give no evidence. Check `discovery members` for lagging boots. Resume with the same operation and leaf.
 During overlap, restart under the leaf's verifying roots and call `with_overlap(&change)` before attaching the rotation handle.
 
 ## Bound memory and traffic

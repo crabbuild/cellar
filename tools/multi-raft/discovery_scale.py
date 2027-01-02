@@ -110,6 +110,8 @@ LIBRARY = (
     "raft::fleet_catalog::service_batches::tests::standby_attempts_respect_holds_and_concurrent_promotions",
     "raft::discovery::service_owner_tests::targeted_service_resume_requires_new_generation_and_preserves_boot",
     "raft::discovery::service_owner_tests::mixed_issuer_progress_waits_for_service_boot_replacement",
+    "raft::discovery::service_owner_tests::issuer_tests::mixed_issuer_rotates_live_managed_and_service_listeners",
+    "raft::discovery::rollout::mixed_rollout_samples_cover_only_managed_neighbors_without_hotspots",
     "raft::fleet_catalog::service_batches::tests::deadline_during_encoding_preserves_old_receipt_and_healthy_neighbors",
     "raft::fleet_catalog::service_batches::tests::shard_overflow_and_cancelled_publishers_do_not_abort_renewals",
     "raft::discovery::listener::tests::renewal_backoff_polls_trust_and_rejects_revocation_before_the_next_write",

@@ -46,9 +46,9 @@ enrollment. Adding, removing or rotating other nodes never moves a member.
 There is no online repartitioning.
 
 Foca exchanges stay local. Voters replicate across partitions through
-the verified Raft directory. A host alone in its catalog partition can
+the verified Raft directory. A partition's only managed host can
 [retire old roots](discovery-operations.md#replace-the-fleet-trust-roots)
-without peer traffic. A silent peer can stall rotation.
+without peer traffic after the issuer barriers. A silent managed peer can stall rotation.
 
 The [seed index](../../../crates/cellule/durability/raft/discovery/seeds.rs)
 selects up to three local peers. A changed generation reenters the

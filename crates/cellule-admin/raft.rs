@@ -224,6 +224,26 @@ pub(crate) async fn discovery_metrics(
         );
         metric("rollout_leaves_ready", "gauge", rollout.leaves_ready as u64);
         metric("rollout_retired", "gauge", rollout.retired as u64);
+        metric(
+            "rollout_paused",
+            "gauge",
+            u64::from(rollout.paused_for_disruption),
+        );
+        if let (Some(inbound), Some(outbound)) = (
+            rollout.managed_inbound_recent,
+            rollout.managed_outbound_recent,
+        ) {
+            metric(
+                "rollout_managed_inbound_recent",
+                "gauge",
+                u64::from(inbound),
+            );
+            metric(
+                "rollout_managed_outbound_recent",
+                "gauge",
+                u64::from(outbound),
+            );
+        }
     }
     metric("rollout_steps_total", "counter", page.rollout_steps);
     metric("renewals_total", "counter", page.renewals);

@@ -2719,6 +2719,8 @@ async function openDiscovery(page: Page, beforeFirstAttempt = false) {
           leaves_ready: 17,
           retired: 0,
           paused_for_disruption: false,
+          managed_inbound_recent: second ? undefined : false,
+          managed_outbound_recent: second ? undefined : true,
         },
         partition: 2,
         partitions: 4,
@@ -2910,6 +2912,11 @@ test("Foca observations page by observer and surface expired trust", async ({
   ).toBeVisible()
   await expect(page.getByText("Trust rollout · In progress")).toBeVisible()
   await expect(page.getByText(/17 verified new leaves/)).toBeVisible()
+  await expect(
+    page.getByText(
+      "Managed traffic in the last 30 seconds · inbound missing · outbound seen"
+    )
+  ).toBeVisible()
   await page.getByText("Observer credentials at sample time").click()
   await expect(page.getByText("de".repeat(32))).toBeVisible()
   await expect(page.getByText("bc".repeat(32))).toBeVisible()
@@ -2919,6 +2926,7 @@ test("Foca observations page by observer and surface expired trust", async ({
   await expect(page.getByText("Revoked", { exact: true })).toBeVisible()
   await expect(page.getByText("bb".repeat(16))).toBeVisible()
   await page.getByRole("button", { name: "Next peers" }).click()
+  await expect(page.getByText(/Managed traffic in the last/)).toHaveCount(0)
   await expect(
     page.getByText("Restore catalog access and check the local boot.")
   ).toBeVisible()
