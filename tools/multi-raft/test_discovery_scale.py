@@ -503,6 +503,7 @@ class DiscoveryScaleTests(unittest.TestCase):
             "service_registration::sdk::named::named_calls_share_pages_without_sharing_authority_or_blocking_other_dials",
             "service_registration::sdk::readers::independent_readers_verify_named_rpc_through_scale_and_fallback",
             "service_registration::sdk::rotation::caller_source_rejects_foreign_scopes_and_late_issuance",
+            "service_registration::sdk::rotation::named_queue_bounds_waits_and_checks_credentials_after_admission",
             "service_registration::sdk::rotation::caller_rotation_and_revocation_preserve_admitted_work",
             "service_registration::sdk::invalid_declarations_leave_no_registration",
             "service_registration::sdk::malformed_frames_backpressure_and_ambiguous_timeout_never_replay",

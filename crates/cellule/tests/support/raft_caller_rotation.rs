@@ -95,6 +95,61 @@ async fn caller_source_rejects_foreign_scopes_and_late_issuance() -> Result<()> 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn named_queue_bounds_waits_and_checks_credentials_after_admission() -> Result<()> {
+    let f = Fixture::new().await?;
+    let hosts = Platform::new()?;
+    let name = Service::<InventoryService>::name("commerce", "inventory")?;
+    let source = Source::new(&f.catalog, name, hosts.caller.clone())?;
+    let service = FleetNamedService::rotating(&f.catalog, name, &source, NonZeroU16::MIN)?;
+    let gate = Arc::new(fault::RegistryGate::default());
+    gate.armed.store(true, Ordering::Release);
+    let waiter = gate.clone();
+    let first = service.clone();
+    let active = f.domain.spawn(async move {
+        fault::gate_read(Fixture::key("head"), waiter, first.connect(TIMEOUT)).await
+    })?;
+    application::enter(&f, &gate).await?;
+    let other = service.clone();
+    ensure!(matches!(
+        other.connect(TIMEOUT).await,
+        Err(DialError::Overloaded)
+    ));
+    ensure!(matches!(
+        service.connect_queued(Duration::ZERO).await,
+        Err(DialError::Invalid)
+    ));
+    ensure!(other.queued_dials() == 0);
+    {
+        let mut cancelled = Box::pin(other.connect_queued(TIMEOUT));
+        ensure!(futures_util::poll!(&mut cancelled).is_pending());
+        ensure!(matches!(
+            service.connect_queued(TIMEOUT).await,
+            Err(DialError::Overloaded)
+        ));
+        ensure!(service.queued_dials() == 1);
+    }
+    ensure!(matches!(
+        service.connect_queued(Duration::from_millis(20)).await,
+        Err(DialError::Deadline)
+    ));
+    let mut queued = Box::pin(other.connect_queued(TIMEOUT));
+    ensure!(futures_util::poll!(&mut queued).is_pending());
+    ensure!(service.queued_dials() == 3);
+    let suspended = source.publish(source.generation(), None)?;
+    gate.resume.notify_one();
+    ensure!(matches!(active.await?, Err(DialError::Superseded)));
+    ensure!(matches!(queued.await, Err(DialError::Unauthorized)));
+    source.publish(suspended, Some(hosts.caller.clone()))?;
+    ensure!(matches!(
+        service.connect_queued(TIMEOUT).await,
+        Err(DialError::NotFound)
+    ));
+    ensure!(other.queued_dials() == 3);
+    f.close().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn caller_rotation_and_revocation_preserve_admitted_work() -> Result<()> {
     Box::pin(caller_lifecycle(Fixture::new().await?, false)).await
 }

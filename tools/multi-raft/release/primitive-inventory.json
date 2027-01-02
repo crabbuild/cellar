@@ -3734,6 +3734,8 @@
         "cellule::sdk::FleetNamedService::new",
         "cellule::sdk::FleetNamedService::rotating",
         "cellule::sdk::FleetNamedService::connect",
+        "cellule::sdk::FleetNamedService::connect_queued",
+        "cellule::sdk::FleetNamedService::queued_dials",
         "cellule::sdk::FleetNamedService::watch",
         "cellule::sdk::FleetServiceConnection",
         "cellule::sdk::FleetServiceConnection::endpoint",

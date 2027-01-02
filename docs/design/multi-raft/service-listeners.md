@@ -124,9 +124,8 @@ Replace both leaves on every new boot.
 - Revocation, supersession or listener failure can cancel active work
   immediately. Keep the normal durability and ambiguous-outcome checks.
 
-Give the calling application a scoped `cellule::sdk::FleetServiceResolver`.
-Configure the same nonzero protocol number on both sides. The host creates
-one resolver per dependency. Its clones share the dial limit.
+Give callers one scoped `cellule::sdk::FleetServiceResolver` per dependency. Clones share the dial limit.
+Configure the same nonzero protocol number on both sides.
 
 ```rust
 let inventory = FleetServiceResolver::new(
@@ -159,12 +158,14 @@ After one yield, singletons collect for 1 ms in the [shard queue](../../../crate
 Use [generated Rust service RPC](../../../tools/cellule-rpc-codegen/README.md#call-a-named-service-from-rust) or reserve a [named instance](../../../crates/cellule/durability/raft/discovery/application/names.rs) with the digest from `FleetServiceName::new` over namespace, service, protocol and capability.
 Labels accept 1–63 lowercase letters, digits or interior hyphens. Publication updates the name index atomically.
 
-`watch().refresh(timeout)` snapshots up to 1,024 boot IDs. Readiness changes independently. Larger names still support `connect(timeout)`.
+- `watch().refresh(timeout)` snapshots up to 1,024 boot IDs. Readiness changes independently.
+- Named `connect(timeout)` supports larger names and refuses a full dial budget immediately.
+- `connect_queued(timeout)` waits within the same deadline before checking credentials. Clones share up to `max_dials` additional waiting slots. `queued_dials()` counts all waits, including cancellations and timeouts.
+
 In `Configured` and `Granted`, verify the retained name page against the pre-dial index. Refresh a changed index before TLS.
 Try up to eight candidates under one deadline. Only absence or explicit unreadiness permits another attempt. Foca hints rank backups.
 
-For other application protocols, `catalog.resolve_service(node, timeout)`
-returns metadata for one revision. Authenticate the application and readiness separately. Treat `owner.next_refresh()` as a hint.
+For other application protocols, `catalog.resolve_service(node, timeout)` returns metadata for one revision. Authenticate the application and readiness separately. Treat `owner.next_refresh()` as a hint.
 
 ## Check availability after a crash
 

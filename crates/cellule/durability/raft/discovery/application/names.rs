@@ -5,7 +5,11 @@
 use super::*;
 use crate::raft::fleet_catalog::{FleetCatalogError, ServiceSelection};
 use cellule_logic::consensus::{NodeId, ProposalId};
-use std::{collections::BTreeMap, num::NonZeroU16};
+use std::{
+    collections::BTreeMap,
+    num::NonZeroU16,
+    sync::atomic::{AtomicU64, Ordering},
+};
 use tokio::sync::Semaphore;
 
 type Error = FleetServiceDialError;
@@ -138,7 +142,13 @@ pub struct FleetNamedService {
     tls: CallerCredentials,
     cursor: Arc<tokio::sync::Mutex<ServiceSelection>>,
     readers: Arc<parking_lot::Mutex<InstanceReaders>>,
-    slots: Arc<Semaphore>,
+    dials: Arc<DialBudget>,
+}
+
+struct DialBudget {
+    active: Semaphore,
+    waiting: Semaphore,
+    queued: AtomicU64,
 }
 
 type InstanceReaders = BTreeMap<(u64, NodeId, ProposalId), reads::Reads>;
@@ -184,13 +194,18 @@ impl FleetNamedService {
         tls: CallerCredentials,
         max_dials: NonZeroU16,
     ) -> Self {
+        let limit = usize::from(max_dials.get());
         Self {
             catalog: catalog.owned_client(catalog.service_domain()),
             name,
             tls,
             cursor: Default::default(),
             readers: Default::default(),
-            slots: Arc::new(Semaphore::new(usize::from(max_dials.get()))),
+            dials: Arc::new(DialBudget {
+                active: Semaphore::new(limit),
+                waiting: Semaphore::new(limit),
+                queued: AtomicU64::new(0),
+            }),
         }
     }
 
@@ -244,8 +259,23 @@ impl FleetNamedService {
 
     /// Try up to eight distinct candidates within the original deadline.
     /// Only a missing or explicitly unready target permits another attempt.
+    /// Return `Overloaded` immediately when all dial slots are occupied.
     pub async fn connect(&self, timeout: Duration) -> Result<FleetServiceConnection, Error> {
         self.connect_observed(timeout, None).await
+    }
+
+    /// Wait for a dial slot within the same deadline as resolution and TLS.
+    /// Clones share a FIFO queue of at most `max_dials` additional waiters.
+    /// A full queue returns `Overloaded`. Dropping the future cancels the wait.
+    /// Credentials and candidates are selected only after admission.
+    pub async fn connect_queued(&self, timeout: Duration) -> Result<FleetServiceConnection, Error> {
+        self.dial(timeout, None, true).await
+    }
+
+    /// Cumulative entries into the shared dial queue, including waits that
+    /// were cancelled or timed out. Immediate admissions and refusals are excluded.
+    pub fn queued_dials(&self) -> u64 {
+        self.dials.queued.load(Ordering::Relaxed)
     }
 
     pub(crate) async fn connect_observed(
@@ -253,20 +283,50 @@ impl FleetNamedService {
         timeout: Duration,
         observer: Option<&crate::raft::discovery::FleetServiceBoot>,
     ) -> Result<FleetServiceConnection, Error> {
+        self.dial(timeout, observer, false).await
+    }
+
+    async fn dial(
+        &self,
+        timeout: Duration,
+        observer: Option<&crate::raft::discovery::FleetServiceBoot>,
+        queue: bool,
+    ) -> Result<FleetServiceConnection, Error> {
         if timeout < Duration::from_millis(1) || timeout > LIMIT {
             return Err(Error::Invalid);
         }
-        let _permit = self.slots.try_acquire().map_err(|_| Error::Overloaded)?;
         let domain = self.catalog.service_domain();
         domain
             .run(async {
                 let end = asyncrt::mono_ms().saturating_add(timeout.as_millis() as u64);
-                asyncrt::timeout_at(
-                    end,
-                    self.tls.checkout(|credentials, generation| {
-                        self.assign(credentials, generation, observer, end)
-                    }),
-                )
+                asyncrt::timeout_at(end, async {
+                    let _permit = match self.dials.active.try_acquire() {
+                        Ok(permit) => permit,
+                        Err(_) if queue => {
+                            let _ticket = self
+                                .dials
+                                .waiting
+                                .try_acquire()
+                                .map_err(|_| Error::Overloaded)?;
+                            self.dials.queued.fetch_add(1, Ordering::Relaxed);
+                            self.dials
+                                .active
+                                .acquire()
+                                .await
+                                .map_err(|_| Error::Overloaded)?
+                        }
+                        Err(_) => return Err(Error::Overloaded),
+                    };
+                    // A late wakeup can deliver both the slot and the timer.
+                    if asyncrt::mono_ms() >= end {
+                        return Err(Error::Deadline);
+                    }
+                    self.tls
+                        .checkout(|credentials, generation| {
+                            self.assign(credentials, generation, observer, end)
+                        })
+                        .await
+                })
                 .await
                 .map_err(|_| Error::Deadline)?
             })
