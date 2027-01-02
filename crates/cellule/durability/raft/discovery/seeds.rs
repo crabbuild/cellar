@@ -173,6 +173,53 @@ fn late_resume_prefers_one_verified_wave_without_skipping_cold_ranks() {
     assert!(sample.is_none());
 }
 
+/// Early listeners can exhaust their renewal window long before the last
+/// listener returns. A direct retry then waits up to 30 seconds. Ask already
+/// observed peers for a Feed during that wait, never the missing listener.
+pub(super) struct FinalSamples {
+    remaining: u8,
+    next: Option<u64>,
+}
+
+impl FinalSamples {
+    pub(super) fn new(resuming: bool) -> Self {
+        Self {
+            remaining: if resuming { 3 } else { 0 },
+            next: None,
+        }
+    }
+
+    /// Poll from the ordinary event loop after renewal sampling retires.
+    /// No extra wakeups. Roster changes never replenish the per-resume cap.
+    pub(super) fn poll(
+        &mut self,
+        now: u64,
+        seeds: &Seeds,
+        shedding: bool,
+        rng: &mut impl Rng,
+    ) -> Option<NodeId> {
+        if self.remaining == 0 {
+            return None;
+        }
+        let missing = seeds.ids.len() - seeds.connected;
+        if seeds.ids.len() < 64 || missing == 0 || seeds.connected == 0 {
+            self.remaining = 0;
+            return None;
+        }
+        if missing != 1 || shedding {
+            self.next = None;
+            return None;
+        }
+        if self.next.is_some_and(|due| now < due) {
+            return None;
+        }
+        let due = now.saturating_add(rng.gen_range(3000..=5000));
+        self.next.replace(due)?;
+        self.remaining -= 1;
+        seeds.connected().choose(rng).copied()
+    }
+}
+
 /// One budget per connected owner. During a staged restart, walking the
 /// missing suffix can hit a different closed listener on *every* turn.
 /// Per-address backoff would therefore allow the entire burst through.

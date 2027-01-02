@@ -137,6 +137,7 @@ LIBRARY = (
     "raft::catalog::range_directory::inventory::tests::inventory_rejects_unrooted_routes_and_missing_births",
     "raft::discovery::tests::cold_join_spreads_across_catalog_and_visits_every_seed",
     "raft::discovery::seeds::late_resume_prefers_one_verified_wave_without_skipping_cold_ranks",
+    "raft::discovery::tests::final_resume_feed_repairs_a_single_gap_without_contacting_the_missing_peer",
     "raft::discovery::partition_tests::churn_timing_counts_only_new_automatic_renewals",
     "raft::discovery::tests::seed_selection_covers_large_rosters_and_tracks_changed_generations",
     "raft::discovery::tests::automatic_renewal_spreads_shared_failures_without_delaying_operator_actions",

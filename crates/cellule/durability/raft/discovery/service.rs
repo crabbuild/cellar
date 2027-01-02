@@ -7,7 +7,7 @@ use super::{
     codec::Wire,
     exchange::{protocol_packets, suspicion_notice, Capture, Expected},
     hints::{Hint, Hints},
-    seeds::{MissingRetry, ResumeSeeds, Round},
+    seeds::{FinalSamples, MissingRetry, ResumeSeeds, Round},
     *,
 };
 use crate::{asyncrt, raft::fleet_catalog::FleetTrustSnapshot};
@@ -507,14 +507,16 @@ impl Service {
         let mut writing = FuturesUnordered::new();
         let mut receipts = Dials::default();
         let mut catch_up = 0u8;
-        let mut retry = MissingRetry::new(large && resume_seeds.is_some());
+        let resuming = large && resume_seeds.is_some();
+        let mut retry = MissingRetry::new(resuming);
+        let mut final_samples = FinalSamples::new(resuming);
         let mut tokens = 128 * 1024u64;
         let mut last = asyncrt::mono_ms();
         let started = last;
         let mut schedule = asyncrt::rng("raft-discovery-seeds");
         // Accept traffic immediately. Give remote safety polls a chance
         // to install our new signed generation before requesting Feeds.
-        let announce_after = if large && resume_seeds.is_some() {
+        let announce_after = if resuming {
             announce_after.max(last.saturating_add(schedule.gen_range(500..=750)))
         } else {
             announce_after
@@ -839,6 +841,15 @@ impl Service {
                 );
                 if let Some(peer) = target {
                     owner.announce(peer, &mut samples)?;
+                }
+            }
+            if rejoin.next == u64::MAX {
+                if let Some(node) = final_samples.poll(now, &seeds, shedding, &mut schedule) {
+                    if let Some(peer) = roster.lookup(node) {
+                        owner.announce(peer, &mut samples)?;
+                        #[cfg(test)]
+                        self.monitor.loopback_final_sample();
+                    }
                 }
             }
             // Use the optional sample budget, never the probe reserve.

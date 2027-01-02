@@ -262,6 +262,73 @@ fn down_identity_can_be_superseded_without_waiting_an_hour() {
 }
 
 #[test]
+fn final_resume_feed_repairs_a_single_gap_without_contacting_the_missing_peer() {
+    use seeds::{FinalSamples, Seeds};
+    let roster = roster(65);
+    let missing = peer(65);
+    let mut rng = StdRng::seed_from_u64(313);
+    let mut view = Seeds::new(&roster, peer(1), (2..65).map(peer));
+    let mut ordinary = FinalSamples::new(false);
+    let mut samples = FinalSamples::new(true);
+    for now in [0, 2999, 5000, 10_000] {
+        assert!(ordinary.poll(now, &view, false, &mut rng).is_none());
+        assert!(samples.poll(now, &view, now >= 5000, &mut rng).is_none());
+    }
+    for now in [10_001, 13_000] {
+        assert!(samples.poll(now, &view, false, &mut rng).is_none());
+    }
+    let selected = samples.poll(15_001, &view, false, &mut rng).unwrap();
+    assert!(view.is_connected(selected));
+    let responder = roster[&selected];
+    let pending = Pending::default();
+    let mut early = instance(peer(1), &roster, &pending);
+    let mut connected = instance(responder, &roster, &pending);
+    let mut rt = AccumulatingRuntime::new();
+    early
+        .apply_many((2..65).map(peer).map(Member::alive), false, &mut rt)
+        .unwrap();
+    connected
+        .apply_many([Member::alive(missing)].into_iter(), false, &mut rt)
+        .unwrap();
+    early.announce(responder, &mut rt).unwrap();
+    let (dst, request) = rt.to_send().unwrap();
+    assert_eq!(dst, responder);
+    connected.handle_data(&request, &mut rt).unwrap();
+    let (dst, feed) = rt.to_send().unwrap();
+    assert_eq!(dst, peer(1));
+    early.handle_data(&feed, &mut rt).unwrap();
+    assert_eq!(early.num_members(), 64);
+    assert!(early.iter_members().any(|m| *m.id() == missing));
+    view.observe(&roster, missing, true);
+    assert!(samples.poll(15_002, &view, false, &mut rng).is_none());
+    view.observe(&roster, missing, false);
+    for now in [20_002, 25_002] {
+        assert!(samples.poll(now, &view, false, &mut rng).is_none());
+    }
+
+    // A second gap cancels the pending request. Closing it cannot
+    // replenish the three attempts on a permanently incomplete view.
+    let mut samples = FinalSamples::new(true);
+    for turn in 0..6 {
+        let now = turn * 15_000;
+        view.observe(&roster, peer(2), false);
+        assert!(samples.poll(now, &view, false, &mut rng).is_none());
+        view.observe(&roster, peer(2), true);
+        assert!(samples.poll(now + 5000, &view, false, &mut rng).is_none());
+        let target = samples.poll(now + 10_000, &view, false, &mut rng);
+        assert_eq!(target.is_some(), turn < 3);
+        if let Some(id) = target {
+            assert!(view.is_connected(id));
+        }
+    }
+    view.remove(peer(2).node);
+    let mut small = FinalSamples::new(true);
+    for now in [0, 5000] {
+        assert!(small.poll(now, &view, false, &mut rng).is_none());
+    }
+}
+
+#[test]
 fn one_observer_tracks_a_thousand_host_roster_and_delivers_a_probe_timer() {
     let roster = roster(1000);
     let pending = Pending::default();

@@ -550,6 +550,8 @@ class DiscoveryScaleTests(unittest.TestCase):
                       scale.LIBRARY)
         self.assertIn("raft::discovery::seeds::late_resume_prefers_one_verified_wave_without_skipping_cold_ranks",
                       scale.LIBRARY)
+        self.assertIn("raft::discovery::tests::final_resume_feed_repairs_a_single_gap_without_contacting_the_missing_peer",
+                      scale.LIBRARY)
         self.assertIn("raft::discovery::tests::staged_resume_yields_to_progress_but_cannot_starve_a_missing_peer",
                       scale.LIBRARY)
         self.assertIn("raft::discovery::tests::resumed_partitions_save_dials_only_while_distinct_peers_return",

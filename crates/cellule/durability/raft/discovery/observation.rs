@@ -200,6 +200,7 @@ pub(super) struct LoopbackTraffic {
     pub dials: [DialOutcomes; DIAL_CLASSES.len()],
     pub reduced: u64,
     pub late: u64,
+    pub final_samples: u64,
 }
 
 // The host and the recovery controller may have different monotonic origins.
@@ -248,6 +249,8 @@ struct State {
     cold_reduced: u64,
     #[cfg(test)]
     late_preferred: u64,
+    #[cfg(test)]
+    final_samples: u64,
     #[cfg(test)]
     probe_replies: u64,
     #[cfg(test)]
@@ -348,6 +351,14 @@ impl Monitor {
     pub(super) fn loopback_members(&self) -> (NodeId, Roster) {
         let state = self.0.lock();
         (state.source.as_ref().unwrap().local, state.observed.clone())
+    }
+
+    #[cfg(test)]
+    pub(super) fn loopback_observer(&self) -> NodeId {
+        let state = self.0.lock();
+        let local = state.source.as_ref().unwrap().local;
+        assert!(!state.observed.contains_key(&local));
+        local
     }
 
     // Sample all owners inside the overload schedule without constructing
@@ -705,6 +716,7 @@ impl Monitor {
             dials: s.dials,
             reduced: s.cold_reduced,
             late: s.late_preferred,
+            final_samples: s.final_samples,
         }
     }
 
@@ -716,6 +728,11 @@ impl Monitor {
     #[cfg(test)]
     pub(super) fn loopback_late(&self) {
         self.0.lock().late_preferred += 1;
+    }
+
+    #[cfg(test)]
+    pub(super) fn loopback_final_sample(&self) {
+        self.0.lock().final_samples += 1;
     }
 
     pub(super) fn dropped(&self) {

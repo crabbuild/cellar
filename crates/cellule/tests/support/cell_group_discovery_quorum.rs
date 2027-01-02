@@ -1035,6 +1035,7 @@ async fn exercise(
         seeds: &seeds,
     };
     let mut baseline = Vec::new();
+    let mut last_resume = None;
     if fallback {
         // The safety poll must still invalidate the removed boot on every
         // owner while all Foca transport, timers and hints are absent.
@@ -1079,6 +1080,9 @@ async fn exercise(
         ensure!(previous.revision() == cut.revision());
         let mut skipped = 0usize;
         for (index, monitor) in monitors.iter().rev().enumerate() {
+            if index + 1 == monitors.len() {
+                last_resume = Some(crate::asyncrt::mono_ms());
+            }
             let prior = monitor.page(None, 1)?.context("suspended owner")?;
             tokio::time::timeout(TIMEOUT * 6, async {
                 loop {
@@ -1139,9 +1143,22 @@ async fn exercise(
         })?;
         ensure!(observation.fleet_boot.as_ref() == Some(&original));
     }
-    converge(&rx, &monitors, total - 1, required_revision, services)
+    ensure!(monitors.len() == total - 1);
+    if fallback {
+        ensure!(services.is_empty());
+        Box::pin(super::partition_tests::after_resume(
+            &rx,
+            &monitors,
+            required_revision,
+            last_resume.context("missing final resume start")?,
+        ))
         .await
-        .context("after isolated removal")?;
+        .context("after rejoining survivors")?;
+    } else {
+        converge(&rx, &monitors, total - 1, required_revision, services)
+            .await
+            .context("after isolated removal")?;
+    }
     if fallback {
         ensure!(baseline.len() == monitors.len());
         Box::pin(checks.verify(rejoin::Stage::Converged)).await?;
@@ -1149,11 +1166,14 @@ async fn exercise(
         let mut growth = 0;
         use super::observation::{DialOutcomes, Feed, DIAL_CLASSES};
         let mut classes = [DialOutcomes::default(); DIAL_CLASSES.len()];
-        let (mut reduced, mut late) = (0, 0);
+        let (mut reduced, mut late, mut final_samples) = (0, 0, 0);
         for (monitor, before) in monitors.iter().zip(baseline) {
             let after = monitor.loopback_traffic();
             reduced += after.reduced - before.reduced;
             late += after.late - before.late;
+            let samples = after.final_samples - before.final_samples;
+            ensure!(samples <= 3);
+            final_samples += samples;
             let (requests, failures, skipped, growing) = before.missing;
             let (sent, errors, paused, progress) = after.missing;
             let prior = before.failures;
@@ -1192,6 +1212,7 @@ async fn exercise(
         }
         eprintln!("resume only: {outbound} outbound failures, missing peers: {admitted} admitted, {failed} failed, {deferred} deferred");
         eprintln!("resume cold: {reduced} reduced rounds, {late} late preferences");
+        eprintln!("resume final: {final_samples} connected samples scheduled");
         for ((name, _), counts) in DIAL_CLASSES.iter().zip(classes) {
             eprintln!(
                 "resume dials {name}: {} completed, {} failed, {} timed out",

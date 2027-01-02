@@ -54,7 +54,7 @@ impl Challenge {
             .context("service in sender partition")?;
         let observer = observers
             .iter()
-            .find(|o| o.loopback_members().0 == member.node)
+            .find(|o| o.loopback_observer() == member.node)
             .context("service monitor")?;
         let trust = observer.loopback_trust().context("service authority")?;
         let host = trust.node(self.src).context("managed sender")?;
@@ -205,7 +205,40 @@ pub(super) async fn after_join(
     scheduled: u64,
 ) -> Result<()> {
     ensure!(observers.len() == 1000 && services.len() == 996);
-    wait_for_convergence(rx, observers, 1000, revision, services, Some(scheduled)).await
+    wait_for_convergence(
+        rx,
+        observers,
+        1000,
+        revision,
+        services,
+        Some(Start::Join(scheduled)),
+    )
+    .await
+}
+
+enum Start {
+    Join(u64),
+    Resume(u64),
+}
+
+/// Include the final mode change and its publication in the timing.
+/// All transport and trust checks still have to pass for every survivor.
+pub(super) async fn after_resume(
+    rx: &watch::Receiver<Trust>,
+    observers: &[Monitor],
+    revision: u64,
+    started: u64,
+) -> Result<()> {
+    ensure!(observers.len() > 1);
+    wait_for_convergence(
+        rx,
+        observers,
+        observers.len(),
+        revision,
+        &[],
+        Some(Start::Resume(started)),
+    )
+    .await
 }
 
 // Diagnostics only. Keep the deadline anchored to the scheduled handoff
@@ -290,8 +323,12 @@ async fn wait_for_convergence(
     expected: usize,
     minimum_revision: u64,
     services: &[Peer],
-    scheduled: Option<u64>,
+    timing: Option<Start>,
 ) -> Result<()> {
+    let resuming = matches!(timing, Some(Start::Resume(_)));
+    let scheduled = timing.map(|start| match start {
+        Start::Join(at) | Start::Resume(at) => at,
+    });
     let start = asyncrt::mono_ms();
     let mut window = scheduled.map(|_| RenewalWindow::start(observers));
     let mut matches_since = vec![None; observers.len()];
@@ -370,16 +407,20 @@ async fn wait_for_convergence(
             }
         }
         for (index, observer) in observers.iter().enumerate() {
-            let (id, observed) = observer.loopback_members();
+            let id = observer.loopback_observer();
             let p = assignment(id, count);
             ensure!(seen.insert(id));
-            ensure!(
-                observed
-                    .keys()
-                    .all(|&n| n != id && assignment(n, count) == p),
-                "foreign observation"
-            );
-            let local = &rosters[&p];
+            if count > 1 {
+                ensure!(
+                    observer
+                        .loopback_members()
+                        .1
+                        .keys()
+                        .all(|&n| n != id && assignment(n, count) == p),
+                    "foreign observation"
+                );
+            }
+            let local = rosters.get(&p).context("observer partition")?;
             let owner = local.get(&id).context("observer identity")?;
             let pending =
                 owner.service_only && owner.generation.get() != 1 + observer.loopback_renewals().0;
@@ -394,6 +435,7 @@ async fn wait_for_convergence(
                     && cut.revision() >= minimum_revision
                     && observer.loopback_current(cut.revision())
                     && observer.mode() == RaftDiscoveryMode::Active
+                    && (!resuming || observer.loopback_load_ready(cut.revision(), false))
                 {
                     matches_since[index].get_or_insert(asyncrt::mono_ms().saturating_sub(origin));
                 } else {
@@ -422,13 +464,33 @@ async fn wait_for_convergence(
             && asyncrt::mono_ms().saturating_sub(at) < 5000
             && rx.borrow().1.revision() == cut.revision()
         {
-            ensure!(rosters.len() == usize::from(count) && target < expected * (expected - 1));
+            ensure!(rosters.len() == usize::from(count));
+            if count == 1 {
+                ensure!(resuming && target == expected * (expected - 1));
+            } else {
+                ensure!(target < expected * (expected - 1));
+            }
             // Read the public pages as well as the raw observer state.
             for observer in observers {
+                if count == 1 {
+                    // A single partition can exceed the public page size.
+                    // The exact identities above come from the full view.
+                    let page = observer.page(None, 1)?.context("missing rejoin page")?;
+                    ensure!(
+                        page.fresh
+                            && page.phase == "active"
+                            && page.mode == RaftDiscoveryMode::Active
+                            && page.partition == 0
+                            && page.partitions == 1
+                            && page.eligible_peers + 1 == expected
+                            && page.remote_participants == 0
+                    );
+                    continue;
+                }
                 let page = observer
                     .page(None, 256)?
                     .context("missing partition page")?;
-                let partition = assignment(observer.loopback_members().0, count);
+                let partition = assignment(observer.loopback_observer(), count);
                 let roster = &rosters[&partition];
                 ensure!(page.partition == partition && page.partitions == count);
                 if scheduled.is_some() {
@@ -459,8 +521,9 @@ async fn wait_for_convergence(
                     .context("missing owner convergence sample")?;
                 times.sort_unstable();
                 let p99 = times[(99 * times.len()).div_ceil(100) - 1];
+                let event = if resuming { "rejoin" } else { "churn" };
                 eprintln!(
-                    "verified churn convergence {}",
+                    "verified {event} convergence {}",
                     serde_json::json!({
                         "owners": times.len(), "p99_ms": p99, "last_ms": times.last(),
                         "edges": edges, "expected_edges": target,
@@ -468,13 +531,18 @@ async fn wait_for_convergence(
                     })
                 );
             }
-            eprintln!("converged: {expected} owners in {elapsed} ms across {count} partitions");
+            if count == 1 {
+                eprintln!("converged: {expected} owners in {elapsed} ms");
+            } else {
+                eprintln!("converged: {expected} owners in {elapsed} ms across {count} partitions");
+            }
             super::tests::failures(observers);
             return Ok(());
         }
         if elapsed >= 180_000 {
             if let Some(window) = window {
-                eprintln!("churn timeout renewals {}", window.report(observers)?);
+                let event = if resuming { "rejoin" } else { "churn" };
+                eprintln!("{event} timeout renewals {}", window.report(observers)?);
             }
             anyhow::bail!("partition convergence timeout");
         }

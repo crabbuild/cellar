@@ -36,12 +36,25 @@ def trial(output, partitions):
     checkpoint("Rejoining")
     take("resumed 901 of 999 owners")
     [(advanced,)] = take(r"resumed all survivors, (\d+) publishers observed a later verified revision")
+    [(payload,)] = take(r"verified rejoin convergence (.+)")
+    view = json.loads(payload)
+    fields = ("owners", "edges", "expected_edges", "p99_ms", "last_ms")
+    if not isinstance(view, dict) or any(type(view.get(k)) is not int for k in fields):
+        raise ValueError("Missing rejoin convergence counters")
+    # Even a perfectly balanced partitioning requires this many directed observations.
+    size, larger = divmod(999, partitions)
+    minimum = 999 * (size - 1) + larger * (size + 1)
+    if (view["owners"] != 999 or not 0 < view["p99_ms"] <= view["last_ms"]
+            or not minimum <= view["edges"] == view["expected_edges"] <= 999 * 998
+            or view["edges"] % 2 or (partitions > 1 and view["edges"] == 999 * 998)):
+        raise ValueError("Incomplete rejoin coverage or inconsistent sample times")
     [(resumed,)] = take(r"converged: 999 owners in (\d+) ms" + suffix)
     checkpoint("Converged")
     [totals] = take(r"resume only: (\d+) outbound failures, missing peers: "
                     r"(\d+) admitted, (\d+) failed, (\d+) deferred")
     failures, admitted, missed, deferred = map(int, totals)
     [(reduced, late)] = take(r"resume cold: (\d+) reduced rounds, (\d+) late preferences")
+    [(samples,)] = take(r"resume final: (\d+) connected samples scheduled")
     purposes = ("cold", "resumed", "ordinary", "supplemental", "missing", "protocol")
     rows = take(r"resume dials (\w+): (\d+) completed, (\d+) failed, (\d+) timed out", len(purposes))
     dials = {}
@@ -55,15 +68,17 @@ def trial(output, partitions):
             or dials["missing"]["failed"] != missed
             or dials["missing"]["completed"] > admitted or not missed
             or growth + backoff != deferred or not min(growth, backoff)
-            or int(advanced) > 999 or int(late) > 999):
+            or int(advanced) > 999 or int(late) > 999 or int(samples) > 3 * 999):
         raise ValueError("Rejoin totals do not reconcile")
     return dict(partitions=partitions, survivors=999, later_revision=int(advanced),
+                from_final_resume_start=view,
                 full_convergence_ms=dict(initial=int(initial[0]), rotated=int(rotated[0]),
                                          after_last_resume=int(resumed)),
                 quorum_writes=12, exact_replays=12, linearizable_reads=12,
                 missing_admitted=admitted, growth_deferrals=growth, backoff_deferrals=backoff,
                 outbound_failures=failures, dials=dials,
-                cold_rounds_reduced=int(reduced), late_preferences=int(late))
+                cold_rounds_reduced=int(reduced), late_preferences=int(late),
+                final_samples_scheduled=int(samples))
 
 
 def report(log):
