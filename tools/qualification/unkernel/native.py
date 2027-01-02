@@ -1,5 +1,5 @@
 # Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
-"""Qualify native Linux applications, cold staging and multi-CPU checkpoints."""
+"""Qualify native Linux applications, repository builds, staging and multi-CPU checkpoints."""
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -398,7 +398,8 @@ def paired_performance(binary, baseline, kernel, output, rounds=60):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("suite", choices=("applications", "repository", "checkpoints", "staging", "mixed", "performance", "ninep", "paired"))
+    parser.add_argument("suite", choices=("applications", "repository", "checkpoints", "staging",
+                                        "mixed", "performance", "ninep", "paired"))
     parser.add_argument("binary", type=Path)
     parser.add_argument("output", type=Path, help="new directory for JSON reports only")
     parser.add_argument("--baseline", type=Path, help="native comparison binary for paired runs")

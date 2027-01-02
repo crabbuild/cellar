@@ -213,7 +213,7 @@ the working directory, environment and entrypoint. Arguments replace CMD.
 Protect private image settings.
 
 For trusted builds, `oci build` requires a private absolute `CELLULE_UNKERNEL_CACHE` and uses 1 GiB of RAM, guest JIT and a 30-minute lifetime.
-The manual SDK mode [linux-repository](../../tools/qualification/unkernel/repository.py) checks committed `cellule-logic` source and runs its `startup_confirmation` integration tests offline in separate ARM64 guests on ARM64 and x86-64 Linux hosts.
+The manual SDK mode [linux-repository](../../tools/qualification/unkernel/repository.py) checks committed `cellule-logic` source and runs its library and integration tests offline in separate ARM64 guests on ARM64 and x86-64 Linux hosts.
 
 ### Choose the command user
 

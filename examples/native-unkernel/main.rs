@@ -64,6 +64,7 @@ struct JobLog {
     receipt: Option<String>,
     oci_args: Vec<String>,
     timed: bool,
+    output_limit: usize,
     pdf_template: Option<std::sync::OnceLock<Template>>,
 }
 
@@ -136,7 +137,7 @@ impl Cell for JobLog {
                 } else {
                     job(name, input)?
                 };
-                Some((compute, command.max_output_bytes(limit(name))))
+                Some((compute, command.max_output_bytes(self.output_limit)))
             } else {
                 ensure!(request.method == "GET", "unsupported request");
                 None
@@ -444,6 +445,8 @@ fn main() -> Result<()> {
                 receipt: receipt.clone(),
                 oci_args: oci_args.clone(),
                 timed,
+                // Retain each nextest result, with a bounded log per build.
+                output_limit: if build { 64 * 1024 } else { limit(name) },
                 pdf_template: batch.then(Default::default),
             })
         })

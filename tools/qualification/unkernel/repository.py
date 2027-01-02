@@ -61,7 +61,14 @@ def snapshot():
         raise ValueError("update the pinned guest Rust image with the repository toolchain")
     source = git("archive", "--format=tar", commit, CRATE)
     lock = package_lock(git("show", f"{commit}:Cargo.lock"))
-    info = dict(commit=commit, crate=CRATE, tree=tree, source_sha256=sha256(source),
+    # This crate uses Cargo's automatic discovery of tests/*.rs. Require
+    # each suite as well as the opt-in library tests to execute in Linux.
+    with tarfile.open(fileobj=io.BytesIO(source)) as archive:
+        suites = sorted(Path(item.name).stem for item in archive if item.isfile()
+                        and Path(item.name).parent == Path(CRATE, "tests") and item.name.endswith(".rs"))
+    if TARGET not in suites:
+        raise ValueError("missing startup confirmation integration target")
+    info = dict(commit=commit, crate=CRATE, tree=tree, source_sha256=sha256(source), suites=suites,
                 lock_sha256=sha256(lock), rust=RUST, nextest=NEXTEST,
                 nextest_sha256=NEXTEST_SHA256, image=IMAGE, builder=BUILDER,
                 guest_arch="aarch64")
@@ -132,7 +139,7 @@ set -- target/debug/deps/libcellule_logic-*.rmeta
 TEST = """
 cargo nextest --version
 cargo nextest run --locked --offline --build-jobs 1 --test-threads 1 \\
-    --color never --status-level pass --no-tests fail --test startup_confirmation
+    --color never --status-level pass --no-tests fail --lib --tests
 set -- target/debug/deps/startup_confirmation-*
 """
 # Do not report success on an empty build, a dep-info file, or stale output.
@@ -145,7 +152,7 @@ done
 """
 
 
-def validate(report, case):
+def validate(report, case, suites):
     elapsed = report["invocation_us"]
     if type(elapsed) is not int or elapsed <= 0 or len(report["records"]) != 1:
         raise ValueError("expected one timed invocation")
@@ -166,9 +173,13 @@ def validate(report, case):
         tests = []
     elif case == "test":
         filename = TARGET + "-[0-9a-f]+"
-        tests = re.findall(r"(?m)^ *PASS .* cellule-logic::" + TARGET + r" (\w+)$", stderr)
-        summary = re.search(r"Summary .* (\d+) tests run: (\d+) passed, 0 skipped", stderr)
-        if (not lines[5].startswith(f"cargo-nextest {NEXTEST} (") or not REQUIRED.issubset(tests)
+        tests = re.findall(r"(?m)^ *PASS .* (cellule-logic(?:::\w+)? [\w:]+)$", stderr)
+        binaries = {test.split()[0] for test in tests}
+        expected = {"cellule-logic"} | {f"cellule-logic::{suite}" for suite in suites}
+        required = {f"cellule-logic::{TARGET} {name}" for name in REQUIRED}
+        summary = re.search(r"(?m)^ *Summary .* (\d+) tests run: (\d+) passed(?: \(\d+ slow\))?, 0 skipped$", stderr)
+        if (not lines[5].startswith(f"cargo-nextest {NEXTEST} (")
+                or binaries != expected or not required.issubset(tests)
                 or len(set(tests)) != len(tests) or not summary
                 or [int(x) for x in summary.groups()] != [len(tests)] * 2):
             raise ValueError(f"incomplete nextest execution: {stderr[-1500:]}")
@@ -198,7 +209,7 @@ def exercise(binary, kernel, disk, info, output):
             elapsed = (time.monotonic_ns() - started) // 1000
             report = json.loads(raw)
             (output / f"{case}.json").write_text(json.dumps(report, indent=2))
-            result = validate(report, case)
+            result = validate(report, case, info["suites"])
             result["process_us"] = elapsed
             results.append(result)
             print(f"{case} passed in {elapsed} us", flush=True)
