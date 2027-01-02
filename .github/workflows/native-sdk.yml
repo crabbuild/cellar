@@ -39,6 +39,9 @@ on:
           - linux-release-soak
           - linux-comparison
           - linux-jit-paired
+          - linux-repository
+          - linux-dependencies
+          - linux-workspace
           - linux-paired-matrix
           - linux-hvf
           - nightly
@@ -222,6 +225,106 @@ jobs:
         with:
           name: unkernel-hvf
           path: ${{ runner.temp }}/hvf.json
+          if-no-files-found: error
+  linux_dependency_image:
+    if: inputs.mode == 'linux-dependencies' || inputs.mode == 'linux-workspace'
+    name: Prepare offline ARM64 Rust dependencies
+    runs-on: ubuntu-22.04-arm
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - uses: actions/cache@v5
+        id: registry
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+          key: guest-registry-${{ env.RUST_VERSION }}-${{ hashFiles('Cargo.lock') }}
+      # The target tree is immutable and never reused for another commit.
+      - uses: actions/cache@v5
+        if: inputs.mode == 'linux-workspace'
+        id: workspace
+        with:
+          path: ${{ runner.temp }}/rust-guest
+          key: guest-workspace-${{ github.sha }}
+      - name: Populate the registry cache and build the offline image
+        if: steps.workspace.outputs.cache-hit != 'true'
+        env:
+          RUSTUP_TOOLCHAIN: ${{ env.RUST_VERSION }}
+          CARGO_NET_OFFLINE: ${{ steps.registry.outputs.cache-hit == 'true' }}
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          python3 -m unittest tools.qualification.unkernel.test_dependencies
+          cargo fetch --locked
+          if [[ "${{ inputs.mode }}" == linux-workspace ]]; then
+            python3 -m unittest tools.qualification.unkernel.test_workspace
+            python3 -m tools.qualification.unkernel.workspace_image "$RUNNER_TEMP/rust-guest"
+          else
+            python3 -m tools.qualification.unkernel.dependencies "$RUNNER_TEMP/rust-guest"
+          fi
+      - uses: actions/upload-artifact@v6
+        with:
+          name: rust-guest-${{ github.sha }}
+          path: ${{ runner.temp }}/rust-guest/
+          retention-days: 1
+          compression-level: 1
+          if-no-files-found: error
+  linux_repository:
+    needs: linux_dependency_image
+    if: >-
+      !cancelled() && (inputs.mode == 'linux-repository' ||
+      ((inputs.mode == 'linux-dependencies' || inputs.mode == 'linux-workspace') &&
+       needs.linux_dependency_image.result == 'success'))
+    name: Cellule Rust CI in ARM64 guests on ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: aarch64, runner: ubuntu-22.04-arm }
+          - { arch: x86_64, runner: ubuntu-22.04 }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Check the qualification harness and build the native host
+        run: |
+          test "$(uname -sm)" = "Linux ${{ matrix.arch }}"
+          python3 -m unittest tools.qualification.unkernel.test_repository
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          python3 tools/qualification/unkernel/fetch.py
+          cargo build --release --locked -j2 -p cellule-container --features unkernel-wasmtime --example native-unkernel
+      - uses: actions/download-artifact@v7
+        if: inputs.mode != 'linux-repository'
+        with:
+          name: rust-guest-${{ github.sha }}
+          path: ${{ runner.temp }}/rust-guest
+      - name: Compile and test dependency-heavy crates in a fresh guest
+        if: inputs.mode == 'linux-dependencies'
+        run: |
+          python3 -m tools.qualification.unkernel.native dependencies target/release/examples/native-unkernel \
+            "$RUNNER_TEMP/repository" --expect-arch "${{ matrix.arch }}" --bundle "$RUNNER_TEMP/rust-guest"
+      - name: Qualify cold builds, workspace cache reuse and concurrent guest tests
+        if: inputs.mode == 'linux-workspace'
+        run: |
+          python3 -m tools.qualification.unkernel.native workspace target/release/examples/native-unkernel \
+            "$RUNNER_TEMP/repository" --expect-arch "${{ matrix.arch }}" --bundle "$RUNNER_TEMP/rust-guest"
+      - name: Check committed source and run nextest in separate disposable guests
+        if: inputs.mode == 'linux-repository'
+        run: |
+          python3 -m tools.qualification.unkernel.native repository target/release/examples/native-unkernel \
+            "$RUNNER_TEMP/repository" --expect-arch "${{ matrix.arch }}"
+      - uses: actions/upload-artifact@v6
+        if: ${{ !cancelled() }}
+        with:
+          name: ${{ inputs.mode }}-${{ matrix.arch }}-${{ github.sha }}
+          path: ${{ runner.temp }}/repository/*.json
           if-no-files-found: error
   paired_linux_jit:
     if: inputs.mode == 'linux-jit-paired'

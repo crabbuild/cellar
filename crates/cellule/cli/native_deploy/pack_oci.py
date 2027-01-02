@@ -15,7 +15,7 @@ import tempfile
 
 # Never mount the host tree or run the target's image during packaging.
 # Docker applies the layers and whiteouts. Only the trusted builder runs.
-BUILD = r"""
+STAGE = r"""
 set -eu
 cd /work
 mkdir root
@@ -56,7 +56,9 @@ INIT
 printf %s "$1" | base64 -d > cellule-oci
 chmod 755 kw-init cellule-oci
 cd /work
-truncate -s "$2"M disk
+"""
+
+BUILD = STAGE + r"""truncate -s "$2"M disk
 mke2fs -q -F -t ext4 -O ^has_journal -L kwroot -d root disk >&2
 cat disk
 """

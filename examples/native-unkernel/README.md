@@ -194,11 +194,9 @@ See the [Apple HVF](hvf.md) and [experimental ARM64 KVM loop](kvm.rs) examples.
 
 ## Run a packaged OCI image
 
-Use `cellule image build --from LOCAL_IMAGE --name NAME` with a trusted local
-Linux ARM64 image. Packaging uses Docker to flatten the target without
-starting it. A separate local builder with `mke2fs` creates the read-only
-ext4 root. The default builder is `debian:bookworm-slim`. On x86 hosts use
-`--builder` to select a separate native builder tag.
+Use `cellule image build --from LOCAL_IMAGE --name NAME` with a trusted Linux ARM64 image.
+Docker flattens it without starting it. A native builder with `mke2fs` creates a read-only ext4 root.
+Use `--builder` to override `debian:bookworm-slim` on x86 hosts.
 
 ```sh
 tools=tools/qualification/unkernel
@@ -210,10 +208,12 @@ digest=$(./target/debug/cellule image inspect "$work/debian" --json | python3 -c
   /bin/sh -ec 'cat /etc/os-release; uname -m'
 ```
 
-Pin the resulting SHA-256 with your deployment. The Rust host verifies it with
-`Image::with_rootfs`. The [launcher](../../crates/cellule/cli/native_deploy/pack_oci.py) preserves
-the working directory, environment and entrypoint. Arguments replace CMD.
-Protect private image settings.
+Pin the root SHA-256 for verification by `Image::with_rootfs`. The [launcher](../../crates/cellule/cli/native_deploy/pack_oci.py) preserves the working directory, environment and entrypoint. Arguments replace CMD. Protect private image settings.
+
+Trusted builds require a private absolute `CELLULE_UNKERNEL_CACHE` and guest JIT. Use `oci build` for 1 GiB and 30 minutes or `oci workspace-build` for 2 GiB and 3,500 seconds when linking the container tests.
+- [linux-repository](../../tools/qualification/unkernel/repository.py) checks and tests committed `cellule-logic` in separate offline ARM64 guests on ARM64 and x86-64 Linux hosts.
+- [linux-dependencies](../../tools/qualification/unkernel/dependencies.py) caches Cargo registry archives and the index, vendors a verified subset of the workspace lock and warms third-party dependencies on ARM64. On both hosts a fresh offline ARM64 guest compiles `cellule-native` and `cellule-egress` from source and runs their library and integration tests.
+- [linux-workspace](../../tools/qualification/unkernel/workspace_ci.py) runs concurrent guest pairs from a [commit-specific cache](../../tools/qualification/unkernel/workspace_image.py). Guests rebuild selected LTX integration suites and container library tests, compile the layout tool from scratch and check all native workspace targets with cached dependencies. The native campaign excludes the Python, JavaScript and RPC qualification packages.
 
 ### Choose the command user
 

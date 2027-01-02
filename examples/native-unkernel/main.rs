@@ -64,6 +64,7 @@ struct JobLog {
     receipt: Option<String>,
     oci_args: Vec<String>,
     timed: bool,
+    output_limit: usize,
     pdf_template: Option<std::sync::OnceLock<Template>>,
 }
 
@@ -136,7 +137,7 @@ impl Cell for JobLog {
                 } else {
                     job(name, input)?
                 };
-                Some((compute, command.max_output_bytes(limit(name))))
+                Some((compute, command.max_output_bytes(self.output_limit)))
             } else {
                 ensure!(request.method == "GET", "unsupported request");
                 None
@@ -267,7 +268,7 @@ fn guest_seconds(name: &str) -> Result<u64> {
 }
 
 fn main() -> Result<()> {
-    const USAGE: &str = "usage: native-unkernel [logs|orders|alpine|debian|volume|oci|pdf] (run | once KEY | status KEY | history) [DATA_DIR] [KERNEL] [IMAGE_DIR | ROOTFS SHA256 [ARG ...]]\n       native-unkernel oci timed DATA_DIR KERNEL ROOTFS SHA256 [ARG ...]\n       native-unkernel stage KERNEL ROUNDS [--ninep]\n       native-unkernel pdf batch DATA_DIR KERNEL IMAGE_DIR PDF...\n       native-unkernel checkpoint (save|resume) DATA_DIR FILE KEY_FILE [KERNEL]\n       native-unkernel prepare [KERNEL]\n       native-unkernel workspace (init|verify) DATA_DIR KEY_FILE [CPUS]\n       native-unkernel workspace cycle DATA_DIR KEY_FILE CPUS START COUNT";
+    const USAGE: &str = "usage: native-unkernel [logs|orders|alpine|debian|volume|oci|pdf] (run | once KEY | status KEY | history) [DATA_DIR] [KERNEL] [IMAGE_DIR | ROOTFS SHA256 [ARG ...]]\n       native-unkernel oci (timed | build | workspace-build) DATA_DIR KERNEL ROOTFS SHA256 [ARG ...]\n       native-unkernel stage KERNEL ROUNDS [--ninep]\n       native-unkernel pdf batch DATA_DIR KERNEL IMAGE_DIR PDF...\n       native-unkernel checkpoint (save|resume) DATA_DIR FILE KEY_FILE [KERNEL]\n       native-unkernel prepare [KERNEL]\n       native-unkernel workspace (init|verify) DATA_DIR KEY_FILE [CPUS]\n       native-unkernel workspace cycle DATA_DIR KEY_FILE CPUS START COUNT";
     let mut args = std::env::args_os().skip(1);
     let first = args.next().context(USAGE)?;
     let (name, action) = match first.to_str() {
@@ -290,9 +291,19 @@ fn main() -> Result<()> {
         Some("debian") => ("debian", args.next().context(USAGE)?),
         _ => ("demo", first),
     };
-    let timed = action == "timed";
+    // A trusted compiler and linker need a larger disposable guest. Keep the
+    // ordinary OCI budget and checkpoint profile unchanged for other callers.
+    let workspace_build = action == "workspace-build";
+    let build = action == "build" || workspace_build;
+    let timed = build || action == "timed";
     ensure!(!timed || name == "oci", USAGE);
-    let lifetime = guest_seconds(name)?;
+    let (ram, lifetime) = if workspace_build {
+        (2048, 3500)
+    } else if build {
+        (1024, 1800)
+    } else {
+        (96, guest_seconds(name)?)
+    };
     let receipt = if matches!(action.to_str(), Some("once" | "status")) {
         Some(
             args.next()
@@ -313,7 +324,7 @@ fn main() -> Result<()> {
         .unwrap_or_else(|| "examples/.cellule/native-unkernel".into());
     let compute =
         match action.to_str() {
-            Some("run" | "once" | "batch" | "timed") => {
+            Some("run" | "once" | "batch" | "timed" | "build" | "workspace-build") => {
                 let kernel = args
                     .next()
                     .map(PathBuf::from)
@@ -369,6 +380,12 @@ fn main() -> Result<()> {
                 })?;
                 let mut image = match name {
                     "logs" | "orders" => file_image(&bytes)?.0,
+                    "oci" if build => {
+                        #[allow(clippy::disallowed_methods)] // CLI-only, private kernel cache.
+                        let path = std::env::var_os("CELLULE_UNKERNEL_CACHE")
+                            .context("OCI builds require CELLULE_UNKERNEL_CACHE")?;
+                        Image::compile_cached_jit(&bytes, std::path::Path::new(&path), 512)?
+                    }
                     _ => load_image(&bytes, 1, name == "oci")?,
                 };
                 if let Some(bundle) = bundle {
@@ -410,7 +427,7 @@ fn main() -> Result<()> {
                 }
                 let image = Arc::new(image);
                 let config = Config::wasmtime(CLASS, image, Ownership::LocalChecksAndExpiry)?
-                    .limits(1, 96, Duration::from_secs(lifetime))?;
+                    .limits(1, ram, Duration::from_secs(lifetime))?;
                 Some(Unkernel::new(config))
             }
             Some("history" | "status") if args.next().is_none() => None,
@@ -431,6 +448,8 @@ fn main() -> Result<()> {
                 receipt: receipt.clone(),
                 oci_args: oci_args.clone(),
                 timed,
+                // Retain each nextest result, with a bounded log per build.
+                output_limit: if build { 64 * 1024 } else { limit(name) },
                 pdf_template: batch.then(Default::default),
             })
         })

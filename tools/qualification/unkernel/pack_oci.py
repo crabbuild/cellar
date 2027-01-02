@@ -5,4 +5,7 @@ from pathlib import Path
 import runpy
 
 _SCRIPT = Path(__file__).resolve().parents[3] / "crates/cellule/cli/native_deploy/pack_oci.py"
-pack = runpy.run_path(str(_SCRIPT), run_name=__name__)["pack"]
+_module = runpy.run_path(str(_SCRIPT), run_name=__name__)
+pack = _module["pack"]
+launcher = _module["launcher"]
+STAGE = _module["STAGE"]
