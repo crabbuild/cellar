@@ -58,6 +58,15 @@ class Meter(BaseHTTPRequestHandler):
     """Forward the original signed Host. Record no headers, keys or bodies."""
 
     protocol_version = "HTTP/1.1"
+    disable_nagle_algorithm = True
+    timeout = 15
+
+    def handle(self):
+        try:
+            super().handle()
+        except ConnectionResetError:
+            # The controller deliberately kills a provider with open sockets.
+            self.close_connection = True
 
     def log_message(self, *args):
         pass

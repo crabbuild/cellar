@@ -20,6 +20,14 @@ import trial_clock
 
 ROOT = Path(__file__).resolve().parents[2]
 REPAIR = tuple(case for case in scale.SCALE if "::quorum_tests::" in case)
+FAULTS = (
+    "raft::discovery::service_owner_tests::mixed_issuer_progress_waits_for_service_boot_replacement",
+    "raft::fleet_catalog::service_batches::tests::batch_reads_enter_the_catalog_clock_and_refuse_a_closed_owner",
+    "raft::discovery::tests::a_missed_suspicion_notice_cannot_delay_or_reverse_down",
+    "raft::discovery::tests::delayed_rumor_cannot_discard_a_current_probe_reply",
+    "raft::discovery::tests::staggered_start_preserves_direct_partition_healing",
+    "raft::discovery::tests::partition_rejoin_limits_silent_dials_and_preserves_direct_attempts",
+)
 STORE_CASES = (
     "service_registration::sdk::rustfs_generated_client_follows_live_scale_out_and_withdrawal",
     "service_registration::application::rustfs_lost_heartbeat_reply_recovers_without_a_catalog_revision",
@@ -50,11 +58,11 @@ def measurements(output):
     return rows
 
 
-def execute(target, cases, env, record):
+def execute(target, cases, env, record, *, ignored=True):
     # Each exact selector must run. A single aggregate pass can hide renamed cases.
     require(cases, "empty managed profile")
     command = ["cargo", "nextest", "run", "--locked", "--build-jobs", "2", "-p", "cellule",
-               *target, "--run-ignored", "only", "--no-tests", "fail", "--no-capture",
+               *target, "--run-ignored", "only" if ignored else "default", "--no-tests", "fail", "--no-capture",
                "--color", "never", "-E", " | ".join(f"test(={name})" for name in cases)]
     record["scheduled"] = list(cases)
     result = subprocess.run(command, cwd=ROOT, env=env, text=True, capture_output=True)
@@ -93,6 +101,7 @@ def run(root, report, hybrid):
         return
     output = execute(CATALOG, scale.NAMED_RPC, None, report.setdefault("catalog", {}))
     report["measurements"] = measurements(output)
+    execute(("--lib",), FAULTS, None, report.setdefault("faults", {}), ignored=False)
     execute(("--lib",), REPAIR, None, report.setdefault("repair", {}))
     with isolated(root) as env:
         execute(CATALOG, STORE_CASES, env, report.setdefault("versioned_store", {}))
