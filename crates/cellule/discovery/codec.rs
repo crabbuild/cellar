@@ -12,24 +12,24 @@ fn invalid(reason: &'static str) -> Error {
     Error::new(ErrorKind::InvalidData, reason)
 }
 
-pub(super) const PEER_BYTES: usize = 16 + 16 + 16 + 8 + 8;
+pub(crate) const PEER_BYTES: usize = 16 + 16 + 16 + 8 + 8;
 const MESSAGE_OFFSET: usize = 2 * PEER_BYTES + 2;
 const TURN_UNDEAD: u8 = 10;
 
 // The fixed header starts with two identities and the source incarnation.
 // Only Gossip and Broadcast are optional. Never classify a probe or its
 // reply as optional, even when it also carries membership updates.
-pub(super) fn is_dissemination(packet: &[u8]) -> bool {
+pub(crate) fn is_dissemination(packet: &[u8]) -> bool {
     matches!(packet.get(MESSAGE_OFFSET), Some(8 | 9))
 }
 
-pub(super) fn is_turn_undead(packet: &[u8]) -> bool {
+pub(crate) fn is_turn_undead(packet: &[u8]) -> bool {
     packet.get(MESSAGE_OFFSET) == Some(&TURN_UNDEAD)
 }
 
-pub(super) struct Wire<'a>(pub(super) &'a dyn Lookup);
+pub(crate) struct Wire<'a>(pub(crate) &'a dyn Lookup);
 
-pub(super) fn put_peer(buf: &mut impl BufMut, peer: Peer) {
+pub(crate) fn put_peer(buf: &mut impl BufMut, peer: Peer) {
     buf.put_slice(&peer.node.bytes());
     buf.put_slice(&peer.boot.bytes());
     buf.put_slice(&peer.process.bytes());
@@ -38,7 +38,7 @@ pub(super) fn put_peer(buf: &mut impl BufMut, peer: Peer) {
 }
 
 impl Wire<'_> {
-    pub(super) fn peer(&self, buf: &mut impl Buf) -> Result<Peer, Error> {
+    pub(crate) fn peer(&self, buf: &mut impl Buf) -> Result<Peer, Error> {
         if buf.remaining() < PEER_BYTES {
             return Err(invalid("short peer"));
         }
@@ -195,7 +195,7 @@ impl Codec<Peer> for Wire<'_> {
 // a known retired boot. Never consult retired identities for header, relay,
 // member or broadcast authorization.
 impl Wire<'_> {
-    pub(super) fn prune_stale_members(
+    pub(crate) fn prune_stale_members(
         &self,
         packet: &mut Vec<u8>,
         header_len: usize,

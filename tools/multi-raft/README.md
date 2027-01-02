@@ -148,18 +148,18 @@ promtool test rules tools/multi-raft/discovery.rules.test.yml
   the original operation. The fixture owns the disks and simulates platform
   authority.
 
-Use `--reservations` for an additional in-memory catalog trial. Stage
-10,000 pending identities across 37 partitions, read every page from a
-cold client, fill the managed roster and require admission to fail without
-losing the reservation. Separately publish 10,000 service boots with TLS
-preflight, read all 40 partitions independently and verify a targeted lookup
-in each. These trials open no listeners.
+Use `--reservations` for two in-memory trials without listeners. Stage 10,000
+identities across 37 partitions, read every page cold, fill the managed roster
+and check refusal preserves the reservation. Publish 10,000 service boots with
+TLS preflight, read 40 partitions independently and verify each targeted lookup.
 
 Run `python3 tools/multi-raft/discovery_scale.py --quorum-loopback` on an isolated
 host or use the [manual workflow](../../.github/workflows/discovery-scale.yml).
-This runs the default checks and a cold inventory walk over 8,192
-histories on 1,000 nodes. Removing a physical birth must invalidate inventory.
-Live trials run last to avoid exhausting ports.
+After default checks, walk 8,192 histories cold on 1,000 nodes. Removing a
+physical birth must invalidate inventory. Live trials run last to conserve ports.
+
+The [named RPC control](../../crates/cellule/tests/support/raft_service_load.rs) compares exact and named connections with generated calls.
+One caller shares readers over 120 operations per window with one, four, then three providers. Counts include background reads.
 
 ### Mixed fleets on loopback
 

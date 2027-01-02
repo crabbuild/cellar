@@ -13,7 +13,7 @@ use std::time::Duration;
 // Keep probes ahead of optional fanout. If a periodic gossip tick coincides
 // with the failed probe, give the subject the first *optional* slot. Carry
 // one displaced packet through the iterator without allocating another queue.
-pub(super) fn protocol_packets<'a, 'roster, R: rand_10::Rng>(
+pub(crate) fn protocol_packets<'a, 'roster, R: rand_10::Rng>(
     owner: &'a Foca<Peer, Wire<'roster>, R, Hints<'roster>>,
     runtime: &'a mut AccumulatingRuntime<Peer>,
     mut notice: Option<(Peer, Bytes)>,
@@ -53,7 +53,7 @@ pub(super) fn protocol_packets<'a, 'roster, R: rand_10::Rng>(
 // Foca can distribute a suspicion without the subject ever receiving it.
 // Copy just the local failed probe's current suspect record to that peer.
 // A relay, an old timer or an already refuted suspicion cannot select a dial.
-pub(super) fn suspicion_notice<R: rand_10::Rng>(
+pub(crate) fn suspicion_notice<R: rand_10::Rng>(
     owner: &mut Foca<Peer, Wire<'_>, R, Hints<'_>>,
     roster: &dyn Lookup,
     timer: &Timer<Peer>,
@@ -122,14 +122,14 @@ fn gossip(
 }
 
 #[derive(Debug)]
-pub(super) struct Expected {
+pub(crate) struct Expected {
     from: Peer,
     message: Message<Peer>,
     suspect: Option<u16>,
 }
 
 impl Expected {
-    pub(super) fn for_request(
+    pub(crate) fn for_request(
         roster: &dyn Lookup,
         request: &Header<Peer>,
         body: &[u8],
@@ -168,7 +168,7 @@ impl Expected {
 
     // The owner already holds its immutable identity for the entire dial.
     // Keep only the remote identity and message in each pending exchange.
-    pub(super) fn matches(&self, recipient: Peer, reply: &Header<Peer>, body: &[u8]) -> bool {
+    pub(crate) fn matches(&self, recipient: Peer, reply: &Header<Peer>, body: &[u8]) -> bool {
         reply.src == self.from
             && reply.dst == recipient
             && reply.message == self.message
@@ -178,7 +178,7 @@ impl Expected {
     }
 }
 
-pub(super) struct Capture<'a> {
+pub(crate) struct Capture<'a> {
     regular: &'a mut AccumulatingRuntime<Peer>,
     roster: &'a dyn Lookup,
     recipient: Peer,
@@ -188,7 +188,7 @@ pub(super) struct Capture<'a> {
 }
 
 impl<'a> Capture<'a> {
-    pub(super) fn new(
+    pub(crate) fn new(
         regular: &'a mut AccumulatingRuntime<Peer>,
         roster: &'a dyn Lookup,
         request: &Header<Peer>,
@@ -204,7 +204,7 @@ impl<'a> Capture<'a> {
         }
     }
 
-    pub(super) fn finish(self) -> std::io::Result<Option<Bytes>> {
+    pub(crate) fn finish(self) -> std::io::Result<Option<Bytes>> {
         if let Some(header) = self.refutation {
             tracing::debug!(
                 event = "foca_suspicion_response_prepared",

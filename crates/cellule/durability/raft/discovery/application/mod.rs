@@ -42,6 +42,22 @@ pub struct FleetServiceCredentials {
 }
 
 impl FleetServiceCredentials {
+    /// SHA-256 fingerprint for an explicit application TLS grant.
+    pub fn fingerprint(&self) -> [u8; 32] {
+        self.pin
+    }
+
+    pub(crate) fn worker_tls(
+        &self,
+        protocol: &[u8],
+    ) -> (Arc<rustls::ClientConfig>, Arc<rustls::ServerConfig>) {
+        let mut client = (*self.client).clone();
+        let mut server = (*self.server).clone();
+        client.alpn_protocols = vec![protocol.to_vec()];
+        server.alpn_protocols = client.alpn_protocols.clone();
+        (Arc::new(client), Arc::new(server))
+    }
+
     pub fn new(
         trust: Vec<CertificateDer<'static>>,
         chain: Vec<CertificateDer<'static>>,

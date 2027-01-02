@@ -19,7 +19,7 @@ allows 1,024 managed enrollments. Each partition can also host 512
 A [terminal removal](../../../crates/cellule/durability/raft/fleet_catalog/retired_nodes.rs)
 frees a slot and retains the old node, disk and engine claims.
 
-Each [owner](../../../crates/cellule/durability/raft/discovery/service.rs)
+Each [owner](../../../crates/cellule/discovery/runtime.rs)
 tracks only its own gossip partition. The independent trust reader still
 holds the entire managed roster. A single partition requires 999,000
 directed observations for full coverage at 1,000 owners and would require
@@ -50,7 +50,7 @@ the verified Raft directory. A host alone in its catalog partition can
 [retire old roots](discovery-operations.md#replace-the-fleet-trust-roots)
 without peer traffic. A silent peer can stall rotation.
 
-The [seed index](../../../crates/cellule/durability/raft/discovery/seeds.rs)
+The [seed index](../../../crates/cellule/discovery/seeds.rs)
 selects up to three local peers. A changed generation reenters the
 missing set. Each selection resolves the current verified binding.
 

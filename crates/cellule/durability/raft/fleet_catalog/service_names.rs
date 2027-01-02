@@ -179,39 +179,68 @@ impl FleetCatalog {
         &self,
         capability: [u8; 32],
         timeout: Duration,
-    ) -> Result<(u64, Candidates)> {
+        partition: (u16, u16),
+        previous: Option<([u8; 32], &Candidates)>,
+    ) -> Result<(u64, [u8; 32], Candidates)> {
         self.run(timeout, async {
             let cut = self.inner.current().await?;
             let root = self.name_root(&cut.head, &hex::encode(capability)).await?;
-            let mut candidates = Candidates::new();
-            let mut cursor = None;
-            let bad = || FleetCatalogError::Corrupt("service candidate");
-            if let Some(root) = root {
-                loop {
-                    let page = self.inner.scan(Some(root), cursor.as_ref(), 64).await?;
-                    if page.entries.is_empty() && cursor.is_none() {
-                        return Err(bad());
-                    }
-                    for entry in page.entries {
-                        if candidates.len() == 1024 {
-                            return Err(FleetCatalogError::Limit);
-                        }
-                        let (node, boot) = candidate(entry)?;
-                        if candidates.insert(node, boot).is_some() {
-                            return Err(bad());
-                        }
-                    }
-                    cursor = page.next;
-                    if cursor.is_none() {
-                        break;
-                    }
+            let revision = root.unwrap_or_default();
+            let total = cut.discovery_service_count();
+            let candidates = match previous {
+                Some((prior, rows)) if prior == revision && rows.len() <= total as usize => {
+                    rows.clone()
                 }
-            }
-            if candidates.len() > cut.discovery_service_count() as usize {
-                return Err(bad());
-            }
-            Ok((cut.revision(), candidates))
+                _ => self.watch_candidates(root, total, partition).await?,
+            };
+            Ok((cut.revision(), revision, candidates))
         })
         .await
+    }
+
+    // Seek directly to the lower hash bound. Read at most one page beyond
+    // this watch's interval, even for names much larger than the watch cap.
+    async fn watch_candidates(
+        &self,
+        root: Option<[u8; 32]>,
+        total: u32,
+        (index, count): (u16, u16),
+    ) -> Result<Candidates> {
+        let mut candidates = Candidates::new();
+        let bad = || FleetCatalogError::Corrupt("service candidate");
+        if !count.is_power_of_two() || index >= count {
+            return Err(bad());
+        }
+        let width = 65536 / u32::from(count);
+        let start = u32::from(index) * width;
+        if let Some(root) = root {
+            let mut cursor = (start > 0).then(|| FleetCursor::before_prefix(root, start as u16));
+            'scan: loop {
+                let page = self.inner.scan(Some(root), cursor.as_ref(), PAGE).await?;
+                if page.entries.is_empty() && (cursor.is_none() || page.next.is_some()) {
+                    return Err(bad());
+                }
+                for entry in page.entries {
+                    if u32::from(entry.hash_prefix()) >= start + width {
+                        break 'scan;
+                    }
+                    if candidates.len() == 1024 {
+                        return Err(FleetCatalogError::Limit);
+                    }
+                    let (node, boot) = candidate(entry)?;
+                    if candidates.insert(node, boot).is_some() {
+                        return Err(bad());
+                    }
+                }
+                cursor = page.next;
+                if cursor.is_none() {
+                    break;
+                }
+            }
+        }
+        if candidates.len() > total as usize {
+            return Err(bad());
+        }
+        Ok(candidates)
     }
 }

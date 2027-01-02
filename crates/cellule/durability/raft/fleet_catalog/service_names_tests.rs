@@ -18,28 +18,83 @@ impl PaginatedListStore for NoListing {
     }
 }
 
+fn open(domain: &ExecutionDomain) -> anyhow::Result<FleetCatalog> {
+    let store = Arc::new(object_store::memory::InMemory::new());
+    let bucket = Bucket::from_clients(
+        store.clone(),
+        store.clone(),
+        Arc::new(NoListing),
+        StorageBackend::S3,
+        "test".into(),
+        "".into(),
+    )?;
+    Ok(FleetCatalog::new(
+        domain,
+        bucket,
+        ClusterId::new([1; 16])?,
+        IncarnationId::new([2; 16])?,
+        "test/",
+    )?)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn page_boundaries_preserve_every_boot_and_limit_only_watches() -> anyhow::Result<()> {
+    let domain = ExecutionDomain::new(tokio::runtime::Handle::current());
+    let catalog = open(&domain)?;
+    domain
+        .run(async {
+            let mut root = None;
+            let mut expected = Candidates::new();
+            assert!(catalog.watch_candidates(None, 0, (0, 1)).await?.is_empty());
+            for n in 1u128..=1025 {
+                let node = n.to_be_bytes();
+                let boot = (n + 4096).to_be_bytes();
+                expected.insert(NodeId::new(node).unwrap(), ProposalId::new(boot).unwrap());
+                root = catalog
+                    .inner
+                    .update(root, &hex::encode(node), Some(boot.to_vec()), 0)
+                    .await?;
+                if !matches!(n, 63..=65 | 127..=129 | 1023..=1025) {
+                    continue;
+                }
+                let snapshot = catalog.watch_candidates(root, n as u32, (0, 1)).await;
+                if n <= 1024 {
+                    assert_eq!(snapshot?, expected);
+                } else {
+                    assert!(matches!(snapshot, Err(FleetCatalogError::Limit)));
+                    let mut combined = Candidates::new();
+                    for index in 0..16 {
+                        for (node, boot) in catalog
+                            .watch_candidates(root, n as u32, (index, 16))
+                            .await?
+                        {
+                            assert!(combined.insert(node, boot).is_none());
+                        }
+                    }
+                    assert_eq!(combined, expected);
+                }
+                let mut selection = ServiceSelection::default();
+                let mut seen = Candidates::new();
+                for _ in 0..n {
+                    let choices = selection.select(&catalog, root.unwrap(), n as u32).await?;
+                    assert_eq!(choices.len(), ATTEMPTS);
+                    assert!(selection.page.len() < PAGE + ATTEMPTS);
+                    let (node, boot) = choices[0];
+                    assert!(seen.insert(node, boot).is_none());
+                }
+                assert_eq!(seen, expected);
+            }
+            Ok::<_, FleetCatalogError>(())
+        })
+        .await??;
+    domain.shutdown().await;
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bounded_selection_rotates_large_names_and_forgets_replaced_boots() -> anyhow::Result<()> {
     let domain = ExecutionDomain::new(tokio::runtime::Handle::current());
-    let store = Arc::new(object_store::memory::InMemory::new());
-    let open = || -> anyhow::Result<FleetCatalog> {
-        let bucket = Bucket::from_clients(
-            store.clone(),
-            store.clone(),
-            Arc::new(NoListing),
-            StorageBackend::S3,
-            "test".into(),
-            "".into(),
-        )?;
-        Ok(FleetCatalog::new(
-            &domain,
-            bucket,
-            ClusterId::new([1; 16])?,
-            IncarnationId::new([2; 16])?,
-            "test/",
-        )?)
-    };
-    let catalog = open()?;
+    let catalog = open(&domain)?;
     domain
         .run(async {
             let mut root = None;

@@ -18,17 +18,17 @@ Foca hint → refresh queue → authority read → authenticated connection
                          periodic or direct lookup
 ```
 
-Keep decisions in `cellule-logic`. The actor owns lifecycle state and emits
-effects for reads, conditional writes, timers, authentication and shutdown.
-The host execution domain supplies clocks, randomness, storage and tasks.
-Tag completions with scope, operation and expected generation. Discard a
-late dial result. Reconcile a late write by its receipt.
+Keep decisions in `cellule-logic`. The actor owns lifecycle state. The execution domain
+supplies clocks, randomness, storage and tasks. Tag completions with scope, operation
+and generation. Discard late dials. Reconcile late writes by receipt.
 
-Expose scoped service selection, connection and watch operations through
-[the SDK](../../crates/cellule/sdk.rs). Keep enrollment grants and exact
-storage routes private to the host. Preserve [Raft hosting exports](../../crates/cellule/durability/raft/hosting.rs)
-while extracting the common Foca owner. The pure core has no dependency on
-Foca or an async runtime.
+The [SDK](../../crates/cellule/sdk.rs) exposes scoped selection, connections and watches.
+Keep grants and storage routes with the [host](../../crates/cellule/durability/raft/hosting.rs).
+[Worker and generated RPC bindings](../../crates/cellule/discovery/bindings/mod.rs) can use ordinary Fleet leases alone. [Managed service groups](../../crates/cellule/application/rpc/discovery/group.rs) share one boot and publish readiness independently.
+
+The [owner](../../crates/cellule/discovery/runtime.rs) pins scope and partition, rejecting late exchanges after roster changes.
+[Managed discovery](../../crates/cellule/durability/raft/discovery/managed.rs) projects snapshots and verified deltas.
+[Fleet](../../crates/cellule/durability/raft/discovery/leases/directory.rs) checks wall and monotonic lease deadlines. Targeted resolution runs independently.
 
 ## Records and ownership
 
@@ -161,10 +161,7 @@ caller's original deadline and a bounded retry budget.
    deadline. Reapply the caller's own ownership, membership and activation
    checks at use. A lost mutation response remains ambiguous.
 
-Pool keys include scope, caller permissions, consumer role, service and
-instance, node, boot, process, binding generation, endpoint, protocol and
-credential epoch. Never return a generic application session to a storage
-caller.
+Key pools by scope, caller permissions, role, service, instance, node, boot, process, binding generation, endpoint, protocol and credential epoch. Keep application sessions separate from storage sessions.
 
 | Result | Behavior |
 | --- | --- |
@@ -174,10 +171,7 @@ caller.
 | Replaced, expired, denied or incompatible | Distinguish `Superseded`, `Expired`, `Unauthorized` and `IncompatibleProtocol`. Refuse the affected route |
 | Capacity exhausted or write outcome unknown | Return `Overloaded` for bounded admission failure or `Unconfirmed` for an unresolved write. Reconcile the latter by ID |
 
-Coalesce hints by scope, service and node for active dependencies. Bound each
-watch and include a revision cursor. On overflow or a missed predecessor,
-signal resynchronization and read a fresh snapshot. Independently refresh
-cross-partition dependencies and recheck failed dials with gossip disabled.
+Coalesce hints by scope, service and node. Bound watches and track a revision cursor. On overflow or a missed predecessor, signal resynchronization and read a fresh snapshot. Refresh cross-partition dependencies independently and recheck failed dials with gossip disabled.
 
 ## Integrate the durability modes
 
@@ -194,10 +188,11 @@ A point read binds lineage, key, endpoint and protocol. Only a fresh [signed lea
 | Reconcile | Check the returned nonce in the lease. On a peer, `last_inbound_session()` identifies the last accepted sender while still observed. Caller cancellation leaves the change staged. Rejoin or restart discards pending changes. Update startup credentials separately |
 | Replace or disable | `set_lease_discovery(Some(next))` preflights credentials and joins the old listener before rebinding. Pass `None` for targeted reads. The next lease renewal withdraws the binding |
 
+[Fleet bindings](../../examples/team-services/fleet.rs) start with eight roots. A full page freezes at 64 rows or 64 KiB. Writers create two children before switching readers to them. Selection checks up to 24 pages and attempts eight dials. Both sides [verify](../../crates/cellule/discovery/bindings/wire.rs) the signed row, channel and leases before dispatch.
+
 ### Multi-Raft
 
-Feed verified changes into the
-[targeted directory](../../crates/cellule/durability/raft/group_host/directory.rs).
+Feed verified changes into the [targeted directory](../../crates/cellule/durability/raft/group_host/directory.rs).
 Keep its independent safety poll, current boot checks, storage pin and
 published process verification. A gossip observation cannot create a peer
 pool, enroll a host or establish leadership. Only a committed group transition

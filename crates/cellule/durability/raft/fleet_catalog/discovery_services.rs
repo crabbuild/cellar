@@ -872,3 +872,76 @@ pub(super) fn checked_publication(
         expected_revision: mutation.expected_revision,
     })
 }
+
+impl FleetCatalog {
+    // One conditional register per member. Boot changes fence older writers
+    // even if a delayed write arrives after a replacement was published.
+    fn instance_key(&self, endpoint: &FleetServiceEndpoint, id: &str) -> String {
+        self.inner.key(&format!(
+            "instances/{}/{}/{}",
+            hex::encode(self.inner.incarnation),
+            hex::encode(endpoint.node.bytes()),
+            hex::encode(id)
+        ))
+    }
+
+    pub(crate) async fn publish_instance(
+        &self,
+        endpoint: &FleetServiceEndpoint,
+        id: &str,
+        record: [u8; 32],
+    ) -> Result<()> {
+        let key = self.instance_key(endpoint, id);
+        let bucket = &self.inner.bucket;
+        let previous = bucket
+            .get_bounded(&key, 32)
+            .await
+            .map_err(FleetCatalogError::Storage)?;
+        let current = self
+            .resolve_service(endpoint.node, Duration::from_secs(3))
+            .await?
+            .ok_or(FleetCatalogError::Conflict)?;
+        if current.boot != endpoint.boot
+            || current.process != endpoint.process
+            || current.catalog != endpoint.catalog
+            || current.capability_digest != endpoint.capability_digest
+            || record[..16] != current.boot.bytes()
+        {
+            return Err(FleetCatalogError::Conflict);
+        }
+        let token = previous.as_ref().map(|(_, token)| token.as_str());
+        let result = bucket.put_cas(&key, record.to_vec(), token).await;
+        // Reconcile a lost response only against the exact readiness nonce.
+        if bucket
+            .get_bounded(&key, 32)
+            .await
+            .map_err(FleetCatalogError::Storage)?
+            .is_some_and(|(bytes, _)| bytes.as_ref() == record)
+        {
+            return Ok(());
+        }
+        result.map_err(FleetCatalogError::Storage)?;
+        Err(FleetCatalogError::Unconfirmed)
+    }
+
+    pub(crate) async fn instance_record(
+        &self,
+        endpoint: &FleetServiceEndpoint,
+        id: &str,
+    ) -> Result<Option<[u8; 32]>> {
+        let Some((bytes, _)) = self
+            .inner
+            .bucket
+            .get_bounded(&self.instance_key(endpoint, id), 32)
+            .await
+            .map_err(FleetCatalogError::Storage)?
+        else {
+            return Ok(None);
+        };
+        let record: [u8; 32] = bytes
+            .as_ref()
+            .try_into()
+            .map_err(|_| FleetCatalogError::Corrupt("instance readiness"))?;
+        Ok((record[..16] == endpoint.boot.bytes() && record[16..] != [0; 16]).then_some(record))
+    }
+}

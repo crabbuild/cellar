@@ -44,6 +44,11 @@ AVAILABILITY = (
 PARTITION_POLICY = (
     "service_registration::sdk::node::fleet_node_drains_admitted_rpc_and_retires_registration",
     "service_registration::sdk::generated_client_follows_live_scale_out_and_withdrawal",
+    "service_registration::sdk::managed_instances_share_one_boot_and_publish_independently",
+    "service_registration::sdk::node::generated_clients_follow_lease_only_instances_and_expire_with_the_host",
+    "service_registration::sdk::node::lease_shutdown_joins_node_and_reports_admitted_rpc_drain_timeout",
+    "service_registration::sdk::node::workload_policy_renews_rejoins_and_fences_stale_clients",
+    "service_registration::sdk::node::workload_group_rotates_both_directions_without_reopening_drained_slots",
     "service_registration::sdk::malformed_frames_backpressure_and_ambiguous_timeout_never_replay",
     "service_registration::sdk::invalid_declarations_leave_no_registration",
     "service_registration::application::named_watch_tracks_publication_and_withdrawal_but_does_not_authorize",
@@ -78,7 +83,10 @@ PARTITION_POLICY = (
     "service_registration::restart_rechecks_the_receipt_when_publication_beats_the_fence",
     "service_registration::restart_preserves_a_newer_boot_and_rejects_damaged_state",
 )
+NAMED_RPC = ("service_registration::sdk::load::named_rpc_across_scale_out_and_withdrawal",)
 LIBRARY = (
+    "raft::discovery::service_owner_tests::owner_pins_scope_and_releases_pending_handshakes",
+    "raft::fleet_catalog::service_names::tests::page_boundaries_preserve_every_boot_and_limit_only_watches",
     "raft::fleet_catalog::service_names::tests::bounded_selection_rotates_large_names_and_forgets_replaced_boots",
     "raft::discovery::heartbeat::tests::handoff_drains_dispatched_work_and_rejects_incomplete_frames",
     "raft::discovery::heartbeat::tests::writer_loss_cancels_an_in_progress_drain",
@@ -185,6 +193,10 @@ SCALE = (
 )
 TRANSITIONS = ("retirement_keeps_required_archive_pins",)
 FLEET = (
+    "node_discovery::fleet_bindings::fleet_workers_share_a_listener_with_independent_grants_and_drain",
+    "node_discovery::fleet_bindings::saturated_shard_preserves_live_instances_and_reclaims_expired_slots",
+    "node_discovery::fleet_bindings::split_publication_preserves_live_rows_and_recovers_interrupted_fanout",
+    "node_discovery::team_fleet::remote_ledger_survives_provider_replacement",
     "node_discovery::node_owns_fleet_discovery_rotation_fallback_and_shutdown",
     "node_discovery::lease_discovery_replaces_a_crashed_writer_at_the_same_address",
     "node_discovery::ordinary_fleet_discovers_lease_peers_rotates_and_serves_without_gossip",
@@ -262,7 +274,7 @@ def run(target, cases, *, ignored=False):
             "--exact", "--test-threads=1", "--color=never", "--format=pretty"]
     if ignored:
         argv.append("--ignored")
-    if cases in (MANAGED, RESERVATIONS, SERVICE_BINDINGS, SERVICE_LOOPBACK, SERVICE_QUORUM, REGISTERED_QUORUM, SERVICE_EXTENDED,
+    if cases in (NAMED_RPC, MANAGED, RESERVATIONS, SERVICE_BINDINGS, SERVICE_LOOPBACK, SERVICE_QUORUM, REGISTERED_QUORUM, SERVICE_EXTENDED,
                  INVENTORY, LOOPBACK, MANAGED_LOOPBACK, FALLBACK_LOOPBACK,
                  PARTITION_LOOPBACK, PARTITION_FALLBACK):
         # Stream recovery, convergence and overload samples separately from libtest.
@@ -778,6 +790,7 @@ def main():
         run(library, SERVICE_BINDINGS, ignored=True)
     # Run last. Short-lived TLS connections can exhaust ephemeral ports.
     if args.quorum_loopback or args.loopback:
+        run(("cellule", "--test", "native_raft_fleet_catalog"), NAMED_RPC, ignored=True)
         run(library, INVENTORY, ignored=True)
         run(library, LOOPBACK, ignored=True)
         # Repeat in a fresh process after the discovery-only trial. A single

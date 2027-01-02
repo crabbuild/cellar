@@ -245,8 +245,7 @@ impl Fetcher {
                 },
                 receive,
             )
-            .await
-            .map_err(anyhow::Error::msg);
+            .await;
             cancellation.disarm();
             super::http::buffer(result?, limit).await
         })
@@ -304,8 +303,7 @@ impl Fetcher {
                 },
                 receive,
             )
-            .await
-            .map_err(anyhow::Error::msg)?;
+            .await?;
             if let Some(limit) = limit {
                 anyhow::ensure!(bytes.len() <= limit, consensus::CommandFailure::Overloaded);
             }
@@ -364,6 +362,8 @@ pub(super) fn body_guard(
 }
 
 impl Context {
+    /// Resolve a declared service in this invocation's deployment. An explicit
+    /// Fleet target also requires a matching host grant in that generation.
     pub fn service(&self, name: &str) -> Result<Fetcher> {
         self.check_binding_turn()?;
         let (_, script, entrypoint) = self
@@ -566,7 +566,6 @@ impl Context {
                         receive,
                     )
                     .await
-                    .map_err(anyhow::Error::msg)
                 }
                 EgressPolicy::Allow => {
                     let head = crate::host_fetch::fetch(

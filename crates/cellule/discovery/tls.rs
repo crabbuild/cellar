@@ -16,7 +16,7 @@ use tokio::{
 const FRAME_RECEIVED: u8 = 1;
 const FRAME_WITH_REPLY: u8 = 2;
 const PROTOCOL: &[u8] = b"cellule-foca-1";
-pub(super) const MAX_PACKET: usize = 8192 - 64 - 2;
+pub(crate) const MAX_PACKET: usize = 8192 - 64 - 2;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -44,7 +44,7 @@ impl Advertisement {
 /// registered server name. Use a rotation handle to change credentials on a live boot.
 #[derive(Clone)]
 pub struct RaftFocaOptions {
-    pub(super) observe_only: bool,
+    pub(crate) observe_only: bool,
     pub(crate) bind: SocketAddr,
     pub(crate) advertise: Advertisement,
     identity: Arc<rustls::sign::SingleCertAndKey>,
@@ -53,7 +53,7 @@ pub struct RaftFocaOptions {
     server: Arc<rustls::ServerConfig>,
     #[cfg(test)]
     receipt_delay: std::time::Duration,
-    pub(super) rotations:
+    pub(crate) rotations:
         Option<Arc<parking_lot::Mutex<Option<tokio::sync::mpsc::Receiver<Rotation>>>>>,
 }
 
@@ -133,7 +133,7 @@ impl RaftFocaOptions {
         Ok(joint)
     }
 
-    pub(super) async fn send(
+    pub(crate) async fn send(
         &self,
         destination: Advertisement,
         name: String,
@@ -165,7 +165,7 @@ impl RaftFocaOptions {
         read_receipt(&mut tls).await
     }
 
-    pub(super) async fn receive(
+    pub(crate) async fn receive(
         &self,
         tcp: TcpStream,
         scope: [u8; 64],
@@ -189,10 +189,10 @@ impl RaftFocaOptions {
 // The request already binds the scope to this connection. A reply can
 // never switch destinations or outlive the original inbound deadline.
 #[derive(Debug)]
-pub(super) struct Receipt(tokio_rustls::server::TlsStream<TcpStream>);
+pub(crate) struct Receipt(tokio_rustls::server::TlsStream<TcpStream>);
 
 impl Receipt {
-    pub(super) async fn finish(mut self, reply: Option<Bytes>) -> anyhow::Result<()> {
+    pub(crate) async fn finish(mut self, reply: Option<Bytes>) -> anyhow::Result<()> {
         if let Some(packet) = reply {
             anyhow::ensure!(
                 (1..=MAX_PACKET).contains(&packet.len()),
@@ -209,7 +209,7 @@ impl Receipt {
     }
 }
 
-pub(super) async fn read_receipt(
+pub(crate) async fn read_receipt(
     mut tls: impl tokio::io::AsyncRead + Unpin,
 ) -> anyhow::Result<Option<Vec<u8>>> {
     let reply = match tls.read_u8().await? {
@@ -233,7 +233,7 @@ pub(super) async fn read_receipt(
     Ok(reply)
 }
 
-pub(super) fn mutual_tls(
+pub(crate) fn mutual_tls(
     trust: Vec<CertificateDer<'static>>,
     identity: Arc<rustls::sign::SingleCertAndKey>,
     protocol: &[u8],
@@ -283,7 +283,7 @@ pub struct RaftFocaRotation {
     sender: tokio::sync::mpsc::Sender<Rotation>,
 }
 
-pub(super) struct Rotation {
+pub(crate) struct Rotation {
     pub activate_unix_ms: u64,
     pub campaign: Option<([u8; 16], RaftFocaTrustChange)>,
     pub options: RaftFocaOptions,
@@ -333,7 +333,7 @@ impl RaftFocaOptions {
 
 impl RaftFocaRotation {
     #[cfg(test)]
-    pub(super) async fn rotate_with_slow_receipts(
+    pub(crate) async fn rotate_with_slow_receipts(
         &self,
         trust: Vec<CertificateDer<'static>>,
         chain: Vec<CertificateDer<'static>>,

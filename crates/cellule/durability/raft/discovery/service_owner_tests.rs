@@ -474,13 +474,13 @@ async fn staged_reservations_size_probes_without_publishing_members() -> Result<
         reserve(&catalog, &mut cut, n).await?;
     }
     let before = catalog.base_trust(None, TIMEOUT).await?;
-    ensure!(!service::large_at_start(false, &before));
-    ensure!(service::large_at_start(true, &before));
+    ensure!(!managed::large_at_start(false, &before));
+    ensure!(managed::large_at_start(true, &before));
     reserve(&catalog, &mut cut, 129).await?;
     let updated = catalog.base_trust(Some(&before), TIMEOUT).await?;
     let cold = catalog.base_trust(None, TIMEOUT).await?;
     for trust in [updated, cold] {
-        ensure!(service::large_at_start(false, &trust));
+        ensure!(managed::large_at_start(false, &trust));
         ensure!(trust.nodes().is_empty() && trust.service_count == 0);
         ensure!(trust.participants().next().is_none());
     }
@@ -1471,4 +1471,159 @@ async fn heartbeat_operator_rejects_stale_and_reused_standbys() -> Result<()> {
     ensure!(!reader.heartbeat_routing(3)?.held);
     domain.shutdown().await;
     Ok(())
+}
+
+/// A different authority can publish identical route bytes. Scope and expiry
+/// must be checked independently, including while a handshake is pending.
+#[derive(Clone)]
+struct TestPublication {
+    scope: [u8; 64],
+    partition: u16,
+    routes: service::Routes,
+    expires: u64,
+}
+
+impl service::Publication for TestPublication {
+    fn scope(&self, _: NodeId) -> ([u8; 64], u16) {
+        (self.scope, self.partition)
+    }
+
+    fn routes(&self, partition: u16) -> Result<service::Routes> {
+        ensure!(partition == self.partition);
+        Ok(self.routes.clone())
+    }
+
+    fn same_discovery(&self, other: &Self) -> bool {
+        self.routes == other.routes
+    }
+
+    fn revoked(&self, _: [u8; 32]) -> bool {
+        false
+    }
+
+    fn allows_hint(&self, _: Peer, _: Peer) -> bool {
+        false
+    }
+
+    fn large_at_start(&self, large: bool) -> bool {
+        large
+    }
+
+    fn live(&self, now: u64) -> bool {
+        now < self.expires
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn owner_pins_scope_and_releases_pending_handshakes() -> Result<()> {
+    let domain = ExecutionDomain::new(tokio::runtime::Handle::current());
+    let result = domain
+        .run(async {
+            let ca = issuer()?;
+
+            #[derive(Clone, Copy)]
+            enum Change {
+                Authority,
+                Partition,
+                Expiry,
+                Pin,
+                Stop,
+                Cancel,
+            }
+            use Change::*;
+            for change in [Authority, Partition, Expiry, Pin, Stop, Cancel] {
+                let listener = TcpListener::bind("127.0.0.1:0").await?;
+                let address = listener.local_addr()?;
+                let options = options(&ca, address)?;
+                let peer = Peer {
+                    service_only: false,
+                    node: NodeId::new([1; 16])?,
+                    boot: ProposalId::new([2; 16])?,
+                    process: ProcessGeneration::new([3; 16])?,
+                    epoch: 1,
+                    generation: NonZeroU64::MIN,
+                };
+                let initial = TestPublication {
+                    scope: [1; 64],
+                    partition: 0,
+                    expires: u64::MAX,
+                    routes: service::Routes {
+                        peers: [(peer.node, peer)].into(),
+                        destinations: [(peer.node, (options.advertise, "localhost".into()))].into(),
+                    },
+                };
+                let at = asyncrt::mono_ms();
+                let (tx, rx) = watch::channel((at, initial.clone()));
+                let (stop, stopped) = watch::channel(false);
+                let owner = Service {
+                    monitor: Monitor::default(),
+                    options,
+                    listener: Some(listener),
+                    local: peer.node,
+                    revision: 1,
+                    hints: Queue::default(),
+                };
+                let mut client = tokio::net::TcpStream::connect(address).await?;
+                {
+                    let mut task = Box::pin(owner.run(rx.clone(), stopped, 0, None));
+                    ensure!(futures_util::poll!(&mut task).is_pending());
+                    ensure!(service::current_exchange(&rx, &initial, peer.node, at, at)?);
+                    let mut next = initial.clone();
+                    match change {
+                        Authority => next.scope[0] += 1,
+                        Partition => next.partition += 1,
+                        Expiry => next.expires = at,
+                        Pin => {
+                            next.routes
+                                .destinations
+                                .get_mut(&peer.node)
+                                .unwrap()
+                                .0
+                                .certificate[0] ^= 1
+                        }
+                        Stop | Cancel => {}
+                    }
+                    match change {
+                        Stop => {
+                            stop.send_replace(true);
+                            asyncrt::timeout(TIMEOUT, task).await??;
+                        }
+                        Cancel => drop(task),
+                        Authority | Partition | Expiry | Pin => {
+                            tx.send_replace((at, next));
+                            ensure!(!service::current_exchange(
+                                &rx, &initial, peer.node, at, at
+                            )?);
+                            let err = asyncrt::timeout(TIMEOUT, task).await?.unwrap_err();
+                            if matches!(change, Expiry) {
+                                ensure!(matches!(
+                                    err.downcast_ref(),
+                                    Some(observation::Renewal::TrustExpired)
+                                ));
+                            } else if matches!(change, Pin) {
+                                ensure!(err.to_string() == "local discovery boot changed");
+                            } else {
+                                ensure!(err.to_string() == "discovery scope changed");
+                            }
+                        }
+                    }
+                }
+                drop(owner);
+                let mut byte = [0; 1];
+                let read = asyncrt::timeout(
+                    TIMEOUT,
+                    tokio::io::AsyncReadExt::read(&mut client, &mut byte),
+                )
+                .await?;
+                ensure!(
+                    matches!(read, Ok(0))
+                        || read.is_err_and(|e| e.kind() == std::io::ErrorKind::ConnectionReset)
+                );
+                drop(TcpListener::bind(address).await?);
+            }
+            Ok::<_, anyhow::Error>(())
+        })
+        .await?;
+    domain.shutdown().await;
+    result
 }

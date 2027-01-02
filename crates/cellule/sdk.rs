@@ -170,8 +170,11 @@ pub use crate::application::limits::{
 pub use crate::application::linux_sandbox;
 pub use crate::application::rpc::discovery::{
     Cellule, CelluleBuilder, Fleet, Service, ServiceApi, ServiceCaller, ServiceDirectory,
-    ServiceRouter,
+    ServiceGroup, ServiceInstanceChanges, ServiceInstanceSnapshot, ServiceInstanceWatch,
+    ServiceManifest, ServiceRouter,
 };
+#[cfg(not(cellule_internal_tests))]
+pub use crate::application::rpc::discovery::{WorkloadGrant, WorkloadIdentity};
 pub use crate::application::*;
 pub use crate::assets::{AssetCache, AssetCacheOptions, AssetResolver, FallbackSource};
 #[cfg(not(cellule_internal_tests))]
@@ -193,6 +196,9 @@ pub use crate::daemon::{
 };
 pub use crate::deploy::{
     workflow_class, EVENT_CATALOG_CLASS, EVENT_STREAM_CLASS, KV_CLASS, QUEUE_CLASS, SQL_CLASS,
+};
+pub use crate::discovery::bindings::{
+    FleetBindingError, FleetServiceBindings, FleetServiceTarget, WorkloadPeers,
 };
 pub use crate::engine_api::{
     Compat, HttpChunkStream, HttpResponse, HttpResponseWebSocket, ModuleSource, QueueBinding,
@@ -227,6 +233,7 @@ pub use crate::protocol::{
     AssetManifestRef, Manifest, ModuleKind, ModuleRef, NativeArtifact, NativeDeployment,
     NodeEnvironmentRef, PythonEnvironmentRef, QueueConsumerConfig, RunWorkerFirst,
 };
+pub use crate::raft::discovery::FleetServiceCredentials;
 pub use crate::raft::discovery::{
     FleetNamedService, FleetServiceConnection, FleetServiceDialError, FleetServiceInstances,
     FleetServiceName, FleetServiceResolver, FleetServiceWatch,

@@ -2,6 +2,8 @@
 
 //! Full public node bootstrap on caller-owned executors and infrastructure.
 #![allow(clippy::disallowed_methods)]
+#[path = "../../../examples/counter/main.rs"]
+mod counter;
 #[path = "support/cell_group_rustfs.rs"]
 mod discovery_store;
 #[path = "../../../tools/qualification/durable_bucket.rs"]
@@ -21,6 +23,11 @@ mod node_cell_queue;
 mod node_discovery;
 #[path = "support/node_fixture.rs"]
 mod node_fixture;
+#[allow(dead_code)]
+#[path = "../../../examples/support/mod.rs"]
+mod support;
+#[path = "../../../examples/team-services/main.rs"]
+mod team_services;
 use node_fixture::*;
 #[path = "support/node_events.rs"]
 mod node_events;

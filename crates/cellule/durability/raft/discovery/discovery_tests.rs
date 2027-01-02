@@ -5,6 +5,7 @@ use super::{
     hints::{Hint, Hints},
     *,
 };
+use crate::discovery::observer::Observer;
 use foca::{
     AccumulatingRuntime, Codec, Config, Foca, Header, Member, Message, OwnedNotification, State,
 };
@@ -574,15 +575,45 @@ async fn live_roster(full: bool) -> anyhow::Result<()> {
         assert!(!retirement.needs_exchange(&before, owner.local));
         assert!(retirement.needs_exchange(&patched, owner.local));
         let (tx, mut rx) = watch::channel((10, before.clone()));
-        assert!(service::current_exchange(&rx, &before, 10, 5009)?);
-        assert!(!service::current_exchange(&rx, &before, 10, 5010)?);
-        assert!(!service::current_exchange(&rx, &before, 10, 9)?);
+        assert!(service::current_exchange(
+            &rx,
+            &before,
+            owner.local,
+            10,
+            5009
+        )?);
+        assert!(!service::current_exchange(
+            &rx,
+            &before,
+            owner.local,
+            10,
+            5010
+        )?);
+        assert!(!service::current_exchange(
+            &rx,
+            &before,
+            owner.local,
+            10,
+            9
+        )?);
         tx.send_replace((11, patched.clone()));
-        assert!(!service::current_exchange(&rx, &before, 10, 12)?);
+        assert!(!service::current_exchange(
+            &rx,
+            &before,
+            owner.local,
+            10,
+            12
+        )?);
         rx.borrow_and_update();
-        assert!(service::current_exchange(&rx, &patched, 11, 12)?);
+        assert!(service::current_exchange(
+            &rx,
+            &patched,
+            owner.local,
+            11,
+            12
+        )?);
         drop(tx);
-        assert!(service::current_exchange(&rx, &patched, 11, 12).is_err());
+        assert!(service::current_exchange(&rx, &patched, owner.local, 11, 12).is_err());
     }
     assert_eq!(trust.nodes().len(), 1000);
     assert!(trust.node(peer(1).node).is_some() && trust.node(peer(1000).node).is_some());
@@ -652,7 +683,7 @@ async fn live_roster(full: bool) -> anyhow::Result<()> {
         service_owner_tests::reserve(&catalog, &mut pending, n).await?;
     }
     let trust = auth.trust_snapshot(timeout).await?;
-    assert!(service::large_at_start(false, &trust));
+    assert!(managed::large_at_start(false, &trust));
     let signer = keys.pop().unwrap();
     let b = owners.pop().unwrap();
     let a = owners.pop().unwrap();

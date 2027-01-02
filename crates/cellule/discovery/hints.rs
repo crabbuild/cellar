@@ -13,13 +13,13 @@ use std::{collections::BTreeMap, io};
 const MAX_PENDING: usize = 256;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) struct Hint {
-    pub(super) peer: Peer,
-    pub(super) revision: u64,
+pub(crate) struct Hint {
+    pub(crate) peer: Peer,
+    pub(crate) revision: u64,
 }
 
 impl Hint {
-    pub(super) fn encode(self) -> Vec<u8> {
+    pub(crate) fn encode(self) -> Vec<u8> {
         let mut bytes = Vec::with_capacity(PEER_BYTES + 8);
         put_peer(&mut bytes, self.peer);
         bytes.put_u64(self.revision);
@@ -33,11 +33,11 @@ impl Invalidates for Hint {
     }
 }
 
-pub(super) struct Hints<'a> {
-    pub(super) roster: &'a dyn Lookup,
+pub(crate) struct Hints<'a> {
+    pub(crate) roster: &'a dyn Lookup,
     // One exact duplicate key per authorized identity, even after draining.
-    pub(super) seen: BTreeMap<NodeId, Hint>,
-    pub(super) pending: &'a parking_lot::Mutex<BTreeMap<NodeId, Hint>>,
+    pub(crate) seen: BTreeMap<NodeId, Hint>,
+    pub(crate) pending: &'a parking_lot::Mutex<BTreeMap<NodeId, Hint>>,
 }
 
 impl BroadcastHandler<Peer> for Hints<'_> {

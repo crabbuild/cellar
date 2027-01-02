@@ -34,9 +34,9 @@ Use `Node::start_with_lease_discovery` for [node-owned Fleet discovery](discover
 To reuse a service listener, map IDs to names with `Node::follow_service_discovery`.
 Hints schedule due lease refreshes. Stop and await caller-owned consumers before shutdown.
 
-The SDK supports scoped service selection and bounded pull watches. A name can
-select another ready instance. A voter or installed follower lookup must
-resolve that exact peer.
+Use [FleetServiceBindings](../../examples/team-services/fleet.rs) for ordinary Fleet Worker calls. Explicit grants bind deployment and service contract. Direct reads check one shard at a time without gossip.
+The [shared builder](../../tools/cellule-rpc-codegen/README.md) supports verified selection and bounded watches with either authority.
+A name can select another ready instance. A voter or installed follower lookup must resolve that exact peer.
 
 | Consumer | Required evidence | Who decides whether a write can complete |
 | --- | --- | --- |
@@ -51,10 +51,10 @@ grant ownership or acknowledge a write.
 
 ## Register a workload automatically
 
-1. Verify a scoped grant for the workload, service names, roles and allowed
-   endpoints. Seeds supply contact addresses. Only the configured authority
-   can admit a participant.
-2. Bind the listeners and preflight credentials. Persist an operation ID,
+1. Supply a ready Fleet node and an outer execution domain to [the workload supervisor](../../crates/cellule/application/rpc/discovery/host/workload.rs). Check the node, lease generation, namespace, contract and dependencies against platform policy.
+   Issue fresh mTLS credentials, scoped peers, an absolute expiry and optional Foca settings.
+   Managed services retain their enrollment journal.
+2. Bind the listeners and preflight credentials. Managed enrollment persists an operation ID,
    payload digest and expected predecessor before requesting admission.
    Reconcile an interrupted operation before publishing a replacement.
 3. Fleet binds discovery to the current lease generation and key. Managed
@@ -63,7 +63,7 @@ grant ownership or acknowledge a write.
 4. Publish each service instance as starting. Read back the committed
    binding. Advertise readiness only after the application passes its
    protocol and reachability checks. Targeted resolution works with gossip off.
-5. Renew availability with jitter under a bounded grant. On graceful shutdown,
+5. Renew before expiry. Fleet retries failed issuance with jitter and refuses expired grants. On shutdown,
    mark the instance draining, stop new assignments, finish bounded work,
    withdraw the exact boot and join all owned tasks.
 
@@ -246,5 +246,5 @@ replacement. Test real isolation and archive recovery across independent machine
 | Lease identity and expiry | [Ownership](../../crates/cellule/fleet/ownership.rs) and [targeted reads](../../crates/cellule/deployment/fleet.rs) |
 | Independent lease renewal | [Lease runtime](../../crates/cellule/fleet/lease_runtime.rs) |
 | Signed peer diagnostics | [Peer probe](../../crates/cellule/fleet/peer/probe.rs) |
-| Foca transport and supervision | [Owner](../../crates/cellule/durability/raft/discovery/service.rs) and [supervisor](../../crates/cellule/durability/raft/discovery/supervisor.rs) |
+| Foca transport and supervision | [Owner](../../crates/cellule/discovery/runtime.rs) and [supervisor](../../crates/cellule/durability/raft/discovery/supervisor.rs) |
 | Service publication and lookup | [Catalog](../../crates/cellule/durability/raft/fleet_catalog/discovery_services.rs) and [listener](../../crates/cellule/durability/raft/discovery/listener.rs) |

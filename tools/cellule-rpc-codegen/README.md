@@ -103,12 +103,21 @@ Generate both sides from the same descriptor with `--discovery`. For
 at the inventory host. The handler receives a `ServiceCaller` with the
 authenticated caller certificate digest and access to declared dependencies.
 
-The platform creates `sdk::Fleet` from the fleet catalog, a service-only
-enrollment, an absolute persistent journal directory, a gossip socket address
-and an issuer. Pin `Service::<InventoryService>::name("commerce", "inventory")?.capability_digest()`
-in each inventory reservation. Issue fresh and distinct discovery and application
-leaves for each requested boot and trust stage. Provide a separate outbound
-credential scoped to inventory. See the [working host and caller](../../crates/cellule/tests/support/raft_service_sdk.rs).
+The platform supplies one `Fleet` to the application.
+
+- On [ordinary Fleet](../../crates/cellule/tests/support/raft_service_node.rs),
+  `Fleet::workload(&domain, node, issue)?` takes ownership of a ready node.
+  The issuer checks `WorkloadIdentity` against policy before returning
+  a `WorkloadGrant`. Use `WorkloadPeers::pinned` for explicit leaves or
+  `WorkloadPeers::named` for a DNS identity under a dedicated application CA.
+  Restrict SAN issuance to that workload. Grant each dependency with `providers`.
+- Supply separate gossip credentials through `discovery` to enable embedded Foca.
+  Without them, resolution uses targeted lease reads.
+- For [managed services](../../crates/cellule/tests/support/raft_service_sdk.rs),
+  use `Fleet::new` with a catalog reservation, persistent journal, gossip address
+  and issuer. Pin `Service::<InventoryService>::name("commerce", "inventory")?.capability_digest()`
+  in the inventory reservation. Use `with_client_credentials` for a shared
+  outbound identity or `dependency` for individual credentials.
 
 ```rust
 let orders = Cellule::builder(fleet)
@@ -116,7 +125,7 @@ let orders = Cellule::builder(fleet)
     .service("orders")
     .listen("0.0.0.0:8080".parse()?)
     .advertise(instance_ip)
-    .dependency::<InventoryService>("inventory", inventory_credentials)
+    .requires::<InventoryService>("inventory")
     .start(OrdersRegistration::service(handler)?)
     .await?;
 let inventory = orders.service::<InventoryService>("inventory")?;
@@ -125,7 +134,7 @@ orders.shutdown().await?;
 let reservation = result?;
 ```
 
-Start waits for publication, fresh local trust and live availability. Each
+Start waits for publication. Keep the outer domain alive until shutdown. Each
 unary call gets a new verified connection. The default timeout is three seconds.
 Use `reserve_with_timeout` to set a deadline from one millisecond to one minute.
 Calls share a per-dependency limit and fail fast on overload.
@@ -133,6 +142,28 @@ Calls share a per-dependency limit and fail fast on overload.
 Once dispatch may have begun, a missing response leaves the outcome unknown. Reconcile
 by business request ID before resubmission. The handler owns authorization,
 idempotency and transaction boundaries.
+
+Fleet renews before the absolute grant expiry and retries issuer failures with
+jitter. Configure a grant lifetime of one second to one day within the leaf
+validity. Rotation drains the old listener before rebinding. Clients follow
+the replacement on later calls. During a gap calls can fail before dispatch.
+For manual control, use `Node::set_fleet_services` and `Node::fleet_service`.
+
+A [managed group](../../crates/cellule/application/rpc/discovery/group.rs)
+shares one enrollment, boot, TLS listener and heartbeat across up to
+64 named instances.
+
+- Pin `group.manifest().capability_digest()` in the reservation and use
+  `start_group(group)`. Pass the same manifest to `group_dependency`.
+  Changing membership requires a new grant.
+- `set_instance_ready` updates one conditional record. Use
+  `discovery().watch_instances` to track individual publications, up to
+  1,024 slots per refresh.
+- For large services use separate watches with
+  `partition(index, count)` for each index from zero to count exclusive.
+  Count must be a power of two through 8,192. `refresh_delta` returns only
+  replacements, additions and removals since the last successful read.
+  Snapshots are advisory. A failed refresh leaves the cursor intact.
 
 ### Coordinate service shutdown
 

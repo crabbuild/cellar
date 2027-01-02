@@ -15,6 +15,8 @@ use tokio_rustls::{server::TlsStream, TlsAcceptor};
 const HANDSHAKES: usize = 32;
 
 type Stream = TlsStream<TcpStream>;
+type Install =
+    Box<dyn FnOnce(FleetServiceEndpoint) -> BoxFuture<'static, anyhow::Result<()>> + Send + Sync>;
 type Handler = dyn Fn(Stream) -> BoxFuture<'static, ()> + Send + Sync;
 
 struct Assignment {
@@ -39,6 +41,7 @@ pub struct FleetServiceApplication {
     capacity: Arc<Semaphore>,
     drain: Duration,
     handler: Arc<Handler>,
+    install: Option<Install>,
 }
 
 impl FleetServiceApplication {
@@ -72,6 +75,7 @@ impl FleetServiceApplication {
             reads: None,
             capacity: Arc::new(Semaphore::new(usize::from(max_assignments.get()))),
             drain,
+            install: None,
             handler: Arc::new(move |stream| Box::pin(handler(stream))),
         })
     }
@@ -132,6 +136,11 @@ impl FleetServiceApplication {
         self
     }
 
+    pub(crate) fn with_install(mut self, install: Install) -> Self {
+        self.install = Some(install);
+        self
+    }
+
     fn available(&self) -> bool {
         self.service_ready() && self.ingress.as_ref().is_none_or(|node| node.ready())
     }
@@ -143,7 +152,7 @@ impl FleetServiceApplication {
     // Keep protocol handlers and half-open handshakes in separate sets.
     // Dropping the listener cancels both, even during DNS-free TCP/TLS I/O.
     pub(in crate::raft::discovery) async fn run(
-        self,
+        mut self,
         catalog: &FleetCatalog,
         node: NodeId,
         boot: ProposalId,
@@ -162,6 +171,9 @@ impl FleetServiceApplication {
                 && endpoint.application_certificate == Some(self.pin()),
             "superseded service application"
         );
+        if let Some(install) = self.install.take() {
+            asyncrt::timeout(Duration::from_secs(30), install(endpoint.clone())).await??;
+        }
         let mut opening = FuturesUnordered::new();
         let mut active = FuturesUnordered::new();
         let mut node_closed = match &self.ingress {

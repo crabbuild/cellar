@@ -487,6 +487,11 @@ class DiscoveryScaleTests(unittest.TestCase):
         self.assertEqual({case for case in scale.PARTITION_POLICY if case.startswith("service_registration::")}, {
             "service_registration::sdk::node::fleet_node_drains_admitted_rpc_and_retires_registration",
             "service_registration::sdk::generated_client_follows_live_scale_out_and_withdrawal",
+            "service_registration::sdk::managed_instances_share_one_boot_and_publish_independently",
+            "service_registration::sdk::node::generated_clients_follow_lease_only_instances_and_expire_with_the_host",
+            "service_registration::sdk::node::lease_shutdown_joins_node_and_reports_admitted_rpc_drain_timeout",
+            "service_registration::sdk::node::workload_policy_renews_rejoins_and_fences_stale_clients",
+            "service_registration::sdk::node::workload_group_rotates_both_directions_without_reopening_drained_slots",
             "service_registration::sdk::invalid_declarations_leave_no_registration",
             "service_registration::sdk::malformed_frames_backpressure_and_ambiguous_timeout_never_replay",
             "service_registration::lost_publication_and_withdrawal_replies_preserve_one_boot",
@@ -568,7 +573,7 @@ class DiscoveryScaleTests(unittest.TestCase):
             if set(flags) & {"--reservations", "--loopback", "--extended-loopback"}:
                 groups.extend((scale.RESERVATIONS, scale.SERVICE_BINDINGS))
             if set(flags) & {"--quorum-loopback", "--loopback"}:
-                groups.extend((scale.INVENTORY, scale.LOOPBACK, scale.MANAGED_LOOPBACK, scale.FALLBACK_LOOPBACK,
+                groups.extend((scale.NAMED_RPC, scale.INVENTORY, scale.LOOPBACK, scale.MANAGED_LOOPBACK, scale.FALLBACK_LOOPBACK,
                                scale.PARTITION_LOOPBACK, scale.PARTITION_FALLBACK, scale.SERVICE_QUORUM,
                                scale.REGISTERED_QUORUM))
             if "--loopback" in flags:
@@ -583,7 +588,9 @@ class DiscoveryScaleTests(unittest.TestCase):
                 self.assertEqual(argv[-len(group):], list(group))
                 if group == scale.FLEET:
                     self.assertEqual(argv[argv.index("--test")+1], "native_node")
-                stream = group in (scale.RESERVATIONS, scale.SERVICE_BINDINGS, scale.SERVICE_QUORUM, scale.SERVICE_LOOPBACK,
+                if group == scale.NAMED_RPC:
+                    self.assertEqual(argv[argv.index("--test")+1], "native_raft_fleet_catalog")
+                stream = group in (scale.NAMED_RPC, scale.RESERVATIONS, scale.SERVICE_BINDINGS, scale.SERVICE_QUORUM, scale.SERVICE_LOOPBACK,
                                    scale.REGISTERED_QUORUM, scale.SERVICE_EXTENDED, scale.INVENTORY,
                                    scale.LOOPBACK, scale.MANAGED_LOOPBACK, scale.FALLBACK_LOOPBACK,
                                    scale.PARTITION_LOOPBACK, scale.PARTITION_FALLBACK)
