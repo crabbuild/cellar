@@ -160,7 +160,7 @@ done
 
 def validate(report, suites):
     elapsed, lines, stderr = repo.invocation(report, "dependencies")
-    if (len(lines) != 8 or lines[0] != "Linux aarch64"
+    if (len(lines) < 8 or lines[0] != "Linux aarch64"
             or not lines[1].startswith(f"rustc {repo.RUST} (")
             or not lines[2].startswith(f"cargo {repo.RUST} (")
             or lines[3:5] != ["/opt/source.tar: OK", "Cargo.lock: OK"]
@@ -170,7 +170,9 @@ def validate(report, suites):
     if sorted(compiled) != sorted(PACKAGES):
         raise ValueError(f"expected only guest workspace builds, got {compiled}")
     artifacts = {}
-    for name, line in zip(PACKAGES, lines[6:]):
+    # nextest --version can include release, commit and host metadata.
+    # The two executable digests must terminate the guest transcript.
+    for name, line in zip(PACKAGES, lines[-2:]):
         target = name.replace("-", "_")
         match = re.fullmatch(r"([0-9a-f]{64})  target/debug/deps/(" + target + "-[0-9a-f]+)", line)
         if not match:

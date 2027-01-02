@@ -48,6 +48,16 @@ class Dependencies(unittest.TestCase):
             with self.assertRaises(ValueError):
                 deps.locked_registry(original, bad)
 
+    def test_version_metadata_precedes_exact_executable_digests(self):
+        data = report()
+        row = data["records"][0]
+        metadata = f"release: {repo.NEXTEST}\ncommit-hash: abc\ncommit-date: date\nhost: aarch64-unknown-linux-gnu\n"
+        row["stdout"] = row["stdout"].replace("a" * 64, metadata + "a" * 64, 1)
+        self.assertEqual(len(deps.validate(data, deps.PACKAGES)["artifacts"]), 2)
+        row["stdout"] += "extra output\n"
+        with self.assertRaisesRegex(ValueError, "executable"):
+            deps.validate(data, deps.PACKAGES)
+
     def test_compilation_and_test_evidence(self):
         self.assertEqual(len(deps.validate(report(), deps.PACKAGES)["passed"]), 2)
         for field, old, new in (("stdout", "cellule_native", "cellule_egress"),
