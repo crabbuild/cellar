@@ -141,12 +141,19 @@ def verify_trial(config, mode, trial):
     trial_clock.verify(trial["clock"])
     agents = trial["starts"]
     require([a["node"] for a in agents] == names + [victim], "incomplete starter inventory")
+    require(all(a["fences"] == a["failed_seals"] == 0 for a in agents),
+            "unexpected self-fence or failed log seal")
+    stopped = [item["pid"] for item in trial["shutdown"]]
     require(len({a["pid"] for a in agents[:-1]}) == count
-            and len(set(trial["stopped"])) == count, "shared participant process")
+            and len(set(stopped)) == count, "shared participant process")
+    for item in trial["shutdown"]:
+        require(item["exit"] == 0 and all(item["report"].get(key) is True
+                for key in ("stopped", "log_quiesced", "durability_closed")),
+                "incomplete shutdown proof")
     require(all(a["generation"] for a in agents)
             and len({a["generation"] for a in agents}) == count + 1, "generation reused")
     require(trial["killed"] == agents[callers]["pid"], "wrong process killed")
-    require(sorted(trial["stopped"]) == sorted(a["pid"] for i, a in enumerate(agents) if i != callers),
+    require(sorted(stopped) == sorted(a["pid"] for i, a in enumerate(agents) if i != callers),
             "missing shutdown confirmation")
     barriers = trial["barriers"]
     network = config.get("network", False)

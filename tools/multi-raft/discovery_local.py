@@ -34,6 +34,18 @@ def child_cpu_us():
     return round(1_000_000 * (usage.ru_utime + usage.ru_stime))
 
 
+async def observe_stderr(stream, entry):
+    # Quiescence can complete even if sealing failed. Preserve the failure
+    # signal independently of the typed shutdown report, never the raw log.
+    entry.update(fences=0, failed_seals=0)
+    async for line in stream:
+        if b"SELF-FENCE:" in line:
+            entry["fences"] += 1
+        if b"node-log close: seal not durable" in line:
+            entry["failed_seals"] += 1
+        sys.stderr.buffer.write(line)
+
+
 async def together(tasks):
     """Complete all issued operations before transferring process ownership."""
     results = await asyncio.gather(*tasks, return_exceptions=True)
@@ -70,9 +82,8 @@ class Agent:
 
     async def stop(self):
         reply = await self.command("stop")
-        require(reply == {"stopped": True} and await asyncio.wait_for(self.process.wait(), 10) == 0,
-                "graceful stop failed")
-        return self.process.pid
+        return dict(pid=self.process.pid, exit=await asyncio.wait_for(self.process.wait(), 10),
+                    report=reply)
 
 
 class Trial:
@@ -83,6 +94,7 @@ class Trial:
         self.relay = None
         self.agents = {}
         self.children = []
+        self.observers = []
         self.evidence = evidence
         self.plan = schedule(config["seed"], self.callers, config["calls"], self.network)
         evidence.update(starts=[], barriers={}, windows={}, stopped=[], schedule=self.plan)
@@ -98,9 +110,11 @@ class Trial:
         proc = await asyncio.create_subprocess_exec(
             self.binary, self.mode, self.root, str(self.nodes), str(self.callers), str(slot),
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
             limit=1024 * 1024, env=env)
         agent = Agent(proc)
         self.children.append(agent)
+        self.observers.append(asyncio.create_task(observe_stderr(proc.stderr, entry)))
         entry["pid"] = proc.pid
         hello = await agent.read(45)
         require(hello["node"] == name and hello["pid"] == proc.pid, "starter identity mismatch")
@@ -267,7 +281,7 @@ class Trial:
         await self.barrier("replaced")
         await self.alternatives(False)
         await self.window("replacement")
-        self.evidence["stopped"] = await together(a.stop() for a in self.agents.values())
+        self.evidence["shutdown"] = await together(a.stop() for a in self.agents.values())
 
 
 async def run(args, report):
@@ -290,6 +304,7 @@ async def run(args, report):
                     finally:
                         try:
                             await together(a.kill() for a in trial.children)
+                            await together(trial.observers)
                         finally:
                             if trial.relay:
                                 await trial.relay.close()

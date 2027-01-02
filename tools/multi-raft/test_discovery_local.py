@@ -29,7 +29,8 @@ def snapshot(epoch):
 
 def trial(active):
     plan = evidence.schedule(607, 1, 2)
-    starts = [dict(node=f"node-{node}", pid=100+i, generation=f"g{i}", started_us=i)
+    starts = [dict(node=f"node-{node}", pid=100+i, generation=f"g{i}", started_us=i,
+                   fences=0, failed_seals=0)
               for i, node in enumerate([0, 1, 2, 1])]
     windows = {}
     for name in plan:
@@ -63,7 +64,10 @@ def trial(active):
                 interruption=dict(issued="interrupt-after-entry", entries=["interrupt-after-entry"],
                                   other_receipts={"node-2": []},
                                   response=dict(error="Unavailable", outcome="unknown")),
-                killed=101, stopped=[100, 102, 103], crash_us=4, restore_us=3)
+                shutdown=[dict(pid=pid, exit=0, report=dict(stopped=True, log_quiesced=True,
+                                                           durability_closed=True))
+                          for pid in (100, 102, 103)],
+                killed=101, crash_us=4, restore_us=3)
 
 
 class DiscoveryEvidenceTests(unittest.TestCase):
@@ -144,6 +148,14 @@ class DiscoveryEvidenceTests(unittest.TestCase):
     def test_unreaped_process(self):
         self.active["reaped"] = False
         self.reject("unreaped")
+
+    def test_failed_seal_cannot_be_counted_as_a_clean_stop(self):
+        self.active["starts"][0]["failed_seals"] = 1
+        self.reject("failed log seal")
+
+    def test_missing_quiescence_proof(self):
+        self.active["shutdown"][0]["report"]["log_quiesced"] = False
+        self.reject("shutdown proof")
 
     def test_loss_of_gossip_during_the_active_measurement(self):
         self.windows["steady"]["after_sessions"]["node-0"] = None

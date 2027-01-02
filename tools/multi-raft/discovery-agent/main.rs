@@ -225,12 +225,17 @@ async fn run(
     };
     let result = Box::pin(agent.serve()).await;
     let outcome = Box::pin(agent.node.shutdown(ShutdownMode::Handoff)).await?;
-    ensure!(
-        matches!(outcome, NodeOutcome::Stopped(ref report) if report.ingress_drained && !report.deadline_elapsed && !report.drain_timed_out),
-        "node did not drain"
-    );
+    let NodeOutcome::Stopped(report) = outcome else {
+        anyhow::bail!("node did not stop gracefully");
+    };
     result?;
-    emit(json!({"stopped":true}))
+    emit(json!({
+        "stopped": report.ingress_drained && report.application_work_drained
+            && report.cells_drained && report.pending_application_events == 0
+            && report.pending_dispatches == 0 && !report.deadline_elapsed && !report.drain_timed_out,
+        "log_quiesced": report.log_quiesced,
+        "durability_closed": report.local_durability_closed,
+    }))
 }
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
