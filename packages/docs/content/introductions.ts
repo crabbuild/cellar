@@ -349,6 +349,8 @@ export const introductions: Record<string, string> = {
     "Check a JavaScript or TypeScript project and bundle its entry point for a native host.",
   "reference/tools/multi-raft":
     "Check how shared groups respond to lost leaders, disk faults and unavailable object storage.",
+  "reference/tools/multi-raft/discovery-agent":
+    "Compare discovery modes on one machine and check RPC receipts when a service drains, loses connectivity or restarts.",
   "reference/tools/multi-raft/release":
     "Identify the evidence required before qualifying a release that uses shared Raft groups.",
   "reference/tools/perf":

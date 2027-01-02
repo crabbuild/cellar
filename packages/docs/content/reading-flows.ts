@@ -252,6 +252,18 @@ export const readingFlows: Record<string, ReadingFlow> = {
       ["Inject fault", "Check recovery"],
     ],
   ],
+  "reference/tools/multi-raft/discovery-agent": [
+    "Verify calls across a failure",
+    "Match scheduled calls with caller outcomes and independent provider receipts in each discovery mode.",
+    [
+      ["Request schedule", "Fleet callers"],
+      ["Fleet callers", "Service providers"],
+      ["Fleet callers", "Call outcomes"],
+      ["Service providers", "Handler receipts"],
+      ["Call outcomes", "Evidence check"],
+      ["Handler receipts", "Evidence check"],
+    ],
+  ],
   "reference/tools/multi-raft/release": [
     "Review evidence for one release",
     "Match the candidate to the required case results and verify the evidence before qualification.",

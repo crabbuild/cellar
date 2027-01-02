@@ -5,6 +5,8 @@
 The [ordinary Fleet controller](../discovery_local.py) starts one [agent](main.rs)
 per process. Choose a new output file outside the checkout on a private scratch volume.
 
+## Compare ordinary Fleet modes
+
 ```sh
 cargo build --locked -p cellule --example discovery-agent
 python3 tools/multi-raft/discovery_local.py --nodes 4 --callers 2 --output "$HOME/Workspace/fleet-local.json"
@@ -29,6 +31,8 @@ reply after handler entry and must remain ambiguous without replay.
   attempts and successful publication writes against retained versions and bytes.
   Totals include background work. Process RSS and TCP descriptors (with
   `lsof`) are point samples.
+
+## Check managed recovery
 
 Run the [managed controls](../discovery_managed.py) with the same external
 output convention and RustFS installed. They check catalog connections and
