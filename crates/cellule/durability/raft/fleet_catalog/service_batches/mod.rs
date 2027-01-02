@@ -424,6 +424,7 @@ impl ShardRead {
     }
 }
 
+#[derive(Clone)]
 struct Observation {
     owner: DomainToken,
     start: cellule_logic::service_availability::Sample,
@@ -470,6 +471,22 @@ struct Committed {
     token: String,
     version: String,
     modified: u64,
+}
+
+impl Committed {
+    // A carried row cannot introduce another link, change the signed
+    // operation, or take its timestamp from the carrying revision.
+    fn proves_origin(&self, current: &Self, row: &Row, node: NodeId, grant: Grant) -> bool {
+        row.origin.as_ref() == Some(&self.version)
+            && self.batch.catalog == current.batch.catalog
+            && self.batch.shard == grant.shard
+            && self.batch.policy == grant.policy
+            && self.batch.revision < current.batch.revision
+            && self
+                .batch
+                .row(node)
+                .is_some_and(|proof| proof.origin.is_none() && proof.pulse == row.pulse)
+    }
 }
 
 // Only the writer's own exact post-CAS GET may seed the next If-Match.
@@ -1052,15 +1069,7 @@ impl FleetCatalog {
                 }
             }
             .ok_or_else(missing)?;
-            let proof = original.batch.row(endpoint.node).ok_or_else(missing)?;
-            if original.version != version
-                || original.batch.catalog != current.batch.catalog
-                || original.batch.shard != grant.shard
-                || original.batch.policy != grant.policy
-                || proof.origin.is_some()
-                || proof.pulse != row.pulse
-                || original.batch.revision >= current.batch.revision
-            {
+            if !original.proves_origin(current, row, endpoint.node, grant) {
                 return Err(missing());
             }
             original.modified
@@ -1101,6 +1110,39 @@ impl FleetCatalog {
         }
     }
 
+    // Only a protected grant may use this candidate. The historical
+    // slot is populated by a versioned GET. Require the same proof as a
+    // fresh origin read and retain its own clock samples on every hit.
+    fn granted_original(
+        &self,
+        endpoint: &FleetServiceEndpoint,
+        grant: Grant,
+    ) -> Option<Observation> {
+        let io = &self.inner.heartbeat_io;
+        let index = usize::from(grant.shard);
+        let cached = |slot: &parking_lot::Mutex<Option<Observation>>| {
+            slot.lock()
+                .as_ref()
+                .filter(|entry| {
+                    entry.owner.same_owner(&self.inner.domain)
+                        && entry.body.matches_key(endpoint.catalog, grant)
+                })
+                .cloned()
+        };
+        let observed = cached(io.observations.get(index)?)?;
+        let current = &observed.body.value;
+        let row = current.batch.row(endpoint.node)?;
+        if row.origin.is_none() {
+            return Some(observed);
+        }
+        let original = cached(io.originals.get(index)?)?;
+        original
+            .body
+            .value
+            .proves_origin(current, row, endpoint.node, grant)
+            .then_some(original)
+    }
+
     // A signed, versioned pulse is positive proof for its original
     // interval. Carry-forward and renewals cannot shorten it. Only the
     // protected publication can invalidate the boot, key or grant.
@@ -1109,41 +1151,25 @@ impl FleetCatalog {
         endpoint: &FleetServiceEndpoint,
         grant: Grant,
     ) -> Result<(Option<Receipt>, cellule_logic::service_availability::Sample)> {
-        let index = usize::from(grant.shard);
-        let io = &self.inner.heartbeat_io;
-        let slot = io
-            .observations
-            .get(index)
-            .ok_or(FleetCatalogError::Conflict)?;
-        let cached = slot
-            .lock()
-            .as_ref()
-            .filter(|entry| {
-                entry.owner.same_owner(&self.inner.domain)
-                    && entry.body.matches_key(endpoint.catalog, grant)
-            })
-            .map(|v| (v.body.value.clone(), v.start, v.received));
-        if let Some((current, start, received)) = cached {
-            // Only an original commit proves its own timestamp. A carried
-            // pulse takes the ordinary fresh current and origin checks.
-            if current
-                .batch
-                .row(endpoint.node)
-                .is_some_and(|row| row.origin.is_none())
-            {
-                let receipt = self
-                    .receipt(&current, OriginRead::Direct, endpoint, grant)
-                    .await?;
-                if receipt.as_ref().is_some_and(|r| {
-                    let now = sample();
-                    let window = r.body.window();
-                    window.deadline(r.modified, start, received).is_some()
-                        && window
-                            .deadline(r.modified, start, now)
-                            .is_some_and(|end| end > now.mono.saturating_add(500))
-                }) {
-                    return Ok((receipt, start));
-                }
+        if usize::from(grant.shard) >= SHARDS {
+            return Err(FleetCatalogError::Conflict);
+        }
+        if let Some(original) = self.granted_original(endpoint, grant) {
+            let start = original.start;
+            let receipt = self
+                .receipt(&original.body.value, OriginRead::Direct, endpoint, grant)
+                .await?;
+            if receipt.as_ref().is_some_and(|r| {
+                let now = sample();
+                let window = r.body.window();
+                window
+                    .deadline(r.modified, start, original.received)
+                    .is_some()
+                    && window
+                        .deadline(r.modified, start, now)
+                        .is_some_and(|end| end > now.mono.saturating_add(500))
+            }) {
+                return Ok((receipt, start));
             }
         }
         let start = sample();

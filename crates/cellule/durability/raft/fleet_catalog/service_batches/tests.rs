@@ -814,7 +814,7 @@ impl FleetCatalog {
                 boot: endpoint.boot.bytes(),
                 process: endpoint.process.bytes(),
                 sequence: 1,
-                issued: 10_000,
+                issued: sample().wall,
                 predecessor_expiry: 0,
             },
             None,
@@ -858,6 +858,25 @@ impl FleetCatalog {
         let after = self.object_traffic().batches;
         assert_eq!(after.historical_gets - before.historical_gets, 1);
         assert_eq!(after.historical_heads - before.historical_heads, 1);
+        // A grant can use the exact version just observed, including
+        // its own clock samples. A carried revision supplies neither.
+        let slot = &self.inner.heartbeat_io.originals[usize::from(grant.shard)];
+        let observed = slot.lock().as_ref().unwrap().start;
+        for _ in 0..2 {
+            let (receipt, start) = self.granted_receipt(&endpoint, grant).await?;
+            assert_eq!(receipt.unwrap().modified, first.modified);
+            assert_eq!(observed, start);
+        }
+        let warm = self.object_traffic().batches;
+        assert_eq!((warm.heads, warm.gets), (after.heads, after.gets));
+        // A clock sample outside the original window forces a fresh
+        // current and original check even when the version IDs match.
+        slot.lock().as_mut().unwrap().start.wall = u64::MAX;
+        let (receipt, _) = self.granted_receipt(&endpoint, grant).await?;
+        assert_eq!(receipt.unwrap().modified, first.modified);
+        let refreshed = self.object_traffic().batches;
+        assert_eq!(refreshed.heads - warm.heads, 2);
+        assert_eq!(refreshed.historical_heads - warm.historical_heads, 1);
         // A direct check cannot substitute that HEAD for a full proof GET.
         self.batch_receipt(&endpoint, grant, service_availability::ReadPurpose::Observe)
             .await?
@@ -920,6 +939,13 @@ impl FleetCatalog {
         put(&current).await?;
         assert!(matches!(
             read().await,
+            Err(FleetCatalogError::Corrupt("original heartbeat receipt"))
+        ));
+        // Even with both slots warm a carried version cannot act as
+        // another carried row's original proof.
+        assert!(self.granted_original(&endpoint, grant).is_none());
+        assert!(matches!(
+            self.granted_receipt(&endpoint, grant).await,
             Err(FleetCatalogError::Corrupt("original heartbeat receipt"))
         ));
         Ok(())
