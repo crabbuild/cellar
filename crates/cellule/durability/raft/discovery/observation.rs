@@ -172,10 +172,21 @@ struct Source {
 
 impl Source {
     fn fresh(&self) -> Option<watch::Ref<'_, Trust>> {
-        self.rx.has_changed().ok()?;
-        let cut = self.rx.borrow();
-        (self.clock.mono_ms().ok()?.checked_sub(cut.0)? < 5000).then_some(cut)
+        current_trust(&self.rx, &self.clock)
     }
+}
+
+const TRUST_LIMIT_MS: u64 = 5000;
+
+/// Only a completed independent poll can advance the authorization clock.
+/// An expired cut remains observable but cannot grant new work.
+pub(crate) fn current_trust<'a>(
+    rx: &'a watch::Receiver<Trust>,
+    clock: &crate::asyncrt::DomainToken,
+) -> Option<watch::Ref<'a, Trust>> {
+    rx.has_changed().ok()?;
+    let cut = rx.borrow();
+    (clock.mono_ms().ok()?.checked_sub(cut.0)? < TRUST_LIMIT_MS).then_some(cut)
 }
 
 #[derive(Default)]
@@ -652,7 +663,7 @@ impl Monitor {
         let age = now
             .checked_sub(at)
             .ok_or_else(|| anyhow::anyhow!("discovery clock regressed"))?;
-        let fresh = age < 5000 && rx.has_changed().is_ok();
+        let fresh = age < TRUST_LIMIT_MS && rx.has_changed().is_ok();
         let observer = hex::encode(local.bytes());
         let mut page = RaftDiscoveryPage {
             catalog_id: hex::encode(trust.catalog()),

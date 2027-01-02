@@ -545,6 +545,8 @@ class DiscoveryScaleTests(unittest.TestCase):
                       scale.LIBRARY)
         self.assertIn("raft::discovery::listener::tests::renewal_backoff_polls_trust_and_rejects_revocation_before_the_next_write",
                       scale.LIBRARY)
+        self.assertIn("raft::transport::tests::directory::fleet::targeted_authorizations_require_a_live_independent_poll",
+                      scale.LIBRARY)
         self.assertIn("raft::catalog::range_directory::inventory::tests::inventory_walks_8192_groups_on_1000_nodes",
                       scale.INVENTORY)
         self.assertIn("raft::discovery::quorum_tests::live_owners_rotate_repair_and_remove",

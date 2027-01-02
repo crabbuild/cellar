@@ -108,6 +108,7 @@ impl RaftTransport {
         let state = &self.handle.0;
         let registry = state.registry.lock().map_err(|_| TransportError::Closed)?;
         state.admit(&registry)?;
+        registry.require_current_trust()?;
         registry
             .fleet_trust
             .as_ref()
@@ -704,10 +705,7 @@ impl State {
         let tcp = self.observed_socket(tcp, metrics::Lane::Control);
         let name = rustls::pki_types::ServerName::try_from(peer.server_name.clone())
             .map_err(|_| TransportError::Identity)?;
-        let mut stream = tokio_rustls::TlsConnector::from(self.tls.client.clone())
-            .connect(name, tcp)
-            .await
-            .map_err(|e| TransportError::Tls(e.to_string()))?;
+        let mut stream = self.connect_tls(name, tcp).await?;
         let exporter = stream
             .get_ref()
             .1

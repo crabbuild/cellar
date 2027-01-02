@@ -190,6 +190,7 @@ LIBRARY = (
     "raft::fleet_catalog::managed_recovery_admission::tests::stable_recovery_slot_refuses_generic_writers_and_competing_disruptions",
     "raft::fleet_catalog::resources::repair::planning::repair_windows_cover_a_thousand_nodes_and_preserve_survivors",
     "raft::discovery::tests::paged_catalog_and_two_live_discovery_owners",
+    "raft::transport::tests::directory::fleet::targeted_authorizations_require_a_live_independent_poll",
     "raft::transport::tests::directory::fleet::rooted_trust_rejects_unenrolled_views_and_changed_pins",
     "raft::transport::tests::directory::fleet::inspection_endpoint_discovery_refuses_unknown_and_superseded_callers",
     "raft::transport::tests::directory::fleet::rooted_removal_cancels_pools_origins_and_seed_owners",

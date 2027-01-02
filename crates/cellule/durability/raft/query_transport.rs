@@ -284,12 +284,13 @@ impl State {
         tcp.set_nodelay(true)?;
         let tcp = self.observed_socket(tcp, metrics::Lane::Query);
         let mut stream = self
-            .bounded(None, async {
-                tokio_rustls::TlsAcceptor::from(self.tls.server.clone())
-                    .accept(tcp)
-                    .await
-                    .map_err(TransportError::tls_handshake)
-            })
+            .bounded(
+                None,
+                self.new_session(
+                    tokio_rustls::TlsAcceptor::from(self.tls.server.clone()).accept(tcp),
+                    TransportError::tls_handshake,
+                ),
+            )
             .await?;
         let exporter = stream
             .get_ref()
@@ -303,6 +304,9 @@ impl State {
                 .bounded(None, read_query_head(&mut stream, &self.options, false))
                 .await?;
             let header = wire::read_request(&head, &self.auth, &exporter, &self.options)?;
+            if source_host.is_none() {
+                self.check_session_trust()?;
+            }
             let source = header.route.source()?;
             let host = (
                 source.node,
@@ -654,10 +658,12 @@ impl State {
                     let tcp = self.observed_socket(tcp, metrics::Lane::Query);
                     let name = rustls::pki_types::ServerName::try_from(peer.server_name.clone())
                         .map_err(|_| TransportError::Identity)?;
-                    tokio_rustls::TlsConnector::from(self.tls.client.clone())
-                        .connect(name, tcp)
-                        .await
-                        .map_err(TransportError::tls_handshake)
+                    self.new_session(
+                        tokio_rustls::TlsConnector::from(self.tls.client.clone())
+                            .connect(name, tcp),
+                        TransportError::tls_handshake,
+                    )
+                    .await
                 })
                 .await?;
             let exporter = tls

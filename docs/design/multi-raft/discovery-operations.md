@@ -6,7 +6,7 @@ Purpose: Keep discovery responsive during restarts, overload and credential chan
 
 Status: **Proposed** · [Foca adapter](gossip-discovery.md) · [Quorum operations](quorum-operations.md)
 
-When [Foca](../../../crates/cellule/discovery/runtime.rs) becomes defunct or trust expires, targeted resolution continues.
+When [Foca](../../../crates/cellule/discovery/runtime.rs) becomes defunct, targeted resolution continues while authoritative trust is fresh.
 The [managed supervisor](../../../crates/cellule/durability/raft/discovery/supervisor.rs) requests a signed successor. [Service listeners](service-listeners.md) renew their gossip generation within the existing boot.
 Changing the address or boot key requires a managed restart. The platform supplies certificates and Cellule orders installation.
 
@@ -91,11 +91,11 @@ can expedite one read, subject to the same rate limit.
 | Five seconds since last complete trust check | Suspend Foca sends, accepts and installs. Close discovery sessions. Refuse new peer authorizations, placements, stops and repair admissions |
 | Confirmed local supersession, incompatible pin or corrupt trust | Fence the local owner through the existing joined close path. Alert immediately |
 
-Five seconds is a proposed maximum for using cached discovery authorization.
-It cannot extend a lease, bypass revocation, renew a proof or authorize a
-write. Existing Raft sessions obey their original validity, lease and log
-limits. Preserve stricter existing error handling. Resume after a complete
-current check and fresh session authentication.
+Targeted [managed transports](../../../crates/cellule/durability/raft/transport_fleet.rs) use the
+[independent poll](../../../crates/cellule/durability/raft/group_host/directory.rs) for new sessions, peer selection and placement.
+At five seconds or if the poller exits, cached snapshots cannot authorize new work.
+Only a complete check restores freshness. New sessions still require authentication.
+Existing Raft sessions retain their original validity, lease and log limits.
 
 Keep checking the authoritative pin and head. Apply verified node changes
 only against their exact predecessor root. Recheck all claims on insertion.

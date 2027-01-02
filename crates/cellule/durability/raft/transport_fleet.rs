@@ -7,7 +7,15 @@ use crate::raft::fleet_catalog::{
 use crate::raft::member_state::JoiningMember;
 
 impl Registry {
+    pub(super) fn require_current_trust(&self) -> Result<(), TransportError> {
+        if let Some((clock, rx)) = &self.fleet_safety {
+            crate::raft::discovery::current_trust(rx, clock).ok_or(TransportError::StalePeer)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn check_fleet_peer(&self, peer: &RaftPeerNode) -> Result<(), TransportError> {
+        self.require_current_trust()?;
         if self.fleet_trust.as_ref().is_some_and(|trust| {
             trust
                 .node(peer.node)
@@ -20,6 +28,22 @@ impl Registry {
 }
 
 impl RaftTransport {
+    /// Bind once for the lifetime of this targeted directory. Installing a
+    /// snapshot (including an equal revision) cannot refresh this deadline.
+    pub(crate) fn bind_fleet_safety(
+        &self,
+        rx: watch::Receiver<crate::raft::discovery::Trust>,
+    ) -> Result<(), TransportError> {
+        let state = &self.handle.0;
+        let mut registry = state.registry.lock().map_err(|_| TransportError::Closed)?;
+        state.admit(&registry)?;
+        if registry.fleet_safety.is_some() || registry.fleet_trust.is_none() {
+            return Err(TransportError::Refused);
+        }
+        registry.fleet_safety = Some((state.domain.clone(), rx));
+        Ok(())
+    }
+
     /// Resolve an endpoint only from an installed rooted trust cut and its
     /// authenticated current node view. Discovery supplies no membership grant.
     pub(crate) fn managed_group_peer(
@@ -31,6 +55,7 @@ impl RaftTransport {
         let state = &self.handle.0;
         let mut registry = state.registry.lock().map_err(|_| TransportError::Closed)?;
         state.admit(&registry)?;
+        registry.require_current_trust()?;
         registry.request_view(node);
         let trust = registry
             .fleet_trust
@@ -70,6 +95,7 @@ impl RaftTransport {
         let state = &self.handle.0;
         let registry = state.registry.lock().map_err(|_| TransportError::Closed)?;
         state.admit(&registry)?;
+        registry.require_current_trust()?;
         let trust = registry
             .fleet_trust
             .as_ref()

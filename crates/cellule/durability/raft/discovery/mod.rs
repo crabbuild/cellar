@@ -38,7 +38,7 @@ mod listener;
 mod mode;
 pub use listener::FleetDiscoveryListener;
 mod observation;
-pub(crate) use observation::Monitor;
+pub(crate) use observation::{current_trust, Monitor};
 pub use observation::{
     RaftDiscoveryConnectionFailures, RaftDiscoveryMember, RaftDiscoveryMode, RaftDiscoveryPage,
     RaftDiscoveryRollout,

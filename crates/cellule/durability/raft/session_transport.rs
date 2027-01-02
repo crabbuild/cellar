@@ -501,10 +501,7 @@ impl State {
         let tcp = self.observed_socket(tcp, metrics::Lane::Control);
         let name = rustls::pki_types::ServerName::try_from(target.peer.server_name.clone())
             .map_err(|_| TransportError::Identity)?;
-        let mut stream = tokio_rustls::TlsConnector::from(self.tls.client.clone())
-            .connect(name, tcp)
-            .await
-            .map_err(|error| TransportError::Tls(error.to_string()))?;
+        let mut stream = self.connect_tls(name, tcp).await?;
         let exporter = stream
             .get_ref()
             .1

@@ -393,6 +393,7 @@ struct Registry {
     // Only enrolled IDs may be queued. A miss cannot introduce an address.
     requested_views: BTreeSet<NodeId>,
     fleet_trust: Option<Arc<crate::raft::fleet_catalog::FleetTrustSnapshot>>,
+    fleet_safety: Option<(DomainToken, watch::Receiver<crate::raft::discovery::Trust>)>,
     seed_peers: BTreeMap<NodeId, directory::SeedPeer>,
     router_refresh: Option<super::group_host::RouterRefreshClient>,
 }
@@ -593,6 +594,7 @@ impl RaftTransport {
                 node_views: BTreeMap::new(),
                 requested_views: BTreeSet::new(),
                 fleet_trust: None,
+                fleet_safety: None,
                 seed_peers: BTreeMap::new(),
                 router_refresh: None,
             }),
@@ -1108,6 +1110,37 @@ impl State {
         }
     }
 
+    fn check_session_trust(&self) -> Result<(), TransportError> {
+        let registry = self.registry.lock().map_err(|_| TransportError::Closed)?;
+        self.admit(&registry)?;
+        registry.require_current_trust()
+    }
+
+    // A handshake can span the trust deadline. Check both edges, without
+    // changing the lifetime or quorum checks of existing Raft streams.
+    async fn new_session<T>(
+        &self,
+        handshake: impl Future<Output = std::io::Result<T>>,
+        classify: fn(std::io::Error) -> TransportError,
+    ) -> Result<T, TransportError> {
+        self.check_session_trust()?;
+        let session = handshake.await.map_err(classify)?;
+        self.check_session_trust()?;
+        Ok(session)
+    }
+
+    async fn connect_tls(
+        &self,
+        name: rustls::pki_types::ServerName<'static>,
+        socket: metrics::Socket<TcpStream>,
+    ) -> Result<tokio_rustls::client::TlsStream<metrics::Socket<TcpStream>>, TransportError> {
+        self.new_session(
+            tokio_rustls::TlsConnector::from(self.tls.client.clone()).connect(name, socket),
+            |e| TransportError::Tls(e.to_string()),
+        )
+        .await
+    }
+
     async fn receive_connection(
         self: Arc<Self>,
         stream: TcpStream,
@@ -1117,12 +1150,12 @@ impl State {
         let stream = self.observed_socket(stream, lane.into());
         let acceptor = tokio_rustls::TlsAcceptor::from(self.tls.server.clone());
         let stream = self
-            .bounded(None, async {
-                acceptor
-                    .accept(stream)
-                    .await
-                    .map_err(|e| TransportError::Tls(e.to_string()))
-            })
+            .bounded(
+                None,
+                self.new_session(acceptor.accept(stream), |e| {
+                    TransportError::Tls(e.to_string())
+                }),
+            )
             .await?;
         let mut stream = BufReader::with_capacity(READ_AHEAD, stream);
         let mut replies = Vec::new();
@@ -1265,6 +1298,9 @@ impl State {
                 return Err(TransportError::Replay);
             }
             let host = header.route.source_host()?;
+            if source_host.is_none() {
+                self.check_session_trust()?;
+            }
             if source_host.as_ref().is_some_and(|h| *h != host) {
                 return Err(TransportError::StalePeer);
             }

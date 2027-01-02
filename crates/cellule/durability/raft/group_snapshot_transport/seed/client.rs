@@ -226,10 +226,7 @@ impl RaftTransport {
                 let socket = state.observed_socket(tcp, metrics::Lane::Data);
                 let name = rustls::pki_types::ServerName::try_from(source.server_name.clone())
                     .map_err(|_| TransportError::Identity)?;
-                tokio_rustls::TlsConnector::from(state.tls.client.clone())
-                    .connect(name, socket)
-                    .await
-                    .map_err(|e| TransportError::Tls(e.to_string()))
+                state.connect_tls(name, socket).await
             })
             .await?;
         let exporter = stream
