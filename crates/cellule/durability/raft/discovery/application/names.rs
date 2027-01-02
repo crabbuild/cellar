@@ -5,6 +5,7 @@
 use super::*;
 use crate::raft::fleet_catalog::{FleetCatalogError, ServiceSelection};
 use cellule_logic::consensus::{NodeId, ProposalId};
+use futures_util::FutureExt;
 use std::{
     collections::BTreeMap,
     num::NonZeroU16,
@@ -323,7 +324,9 @@ impl FleetNamedService {
                     }
                     self.tls
                         .checkout(|credentials, generation| {
-                            self.assign(credentials, generation, observer, end)
+                            // Keep page scans and exact dials behind one Send
+                            // boundary for downstream application futures.
+                            self.assign(credentials, generation, observer, end).boxed()
                         })
                         .await
                 })
@@ -348,11 +351,15 @@ impl FleetNamedService {
             }
             Ok(Duration::from_millis(ms))
         };
-        let mut hint = self
-            .cursor
-            .lock()
-            .await
-            .hint(self.catalog.service_read_status(), generation);
+        let mut hint = crate::bucket::CatalogPurpose::ClientResolve
+            .during(async {
+                let mut cursor = self.cursor.lock().await;
+                cursor
+                    .hint(&self.catalog, generation, remaining()?)
+                    .await
+                    .map_err(Error::from)
+            })
+            .await?;
         // The first exact read validates the entire candidate page. A changed
         // root or a vanished first node costs one fresh selection before TLS.
         // After that point only the original eight candidates are eligible.

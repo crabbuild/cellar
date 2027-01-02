@@ -174,6 +174,22 @@ impl Grant {
 }
 
 impl FleetCatalog {
+    // Page continuation may borrow an already-open cut, never wait behind
+    // a refresh, open a new grant or advance its observation time. A cached
+    // page can only propose a candidate for the exact pre-dial check.
+    pub(super) fn cached_service_page_cut(&self, generation: u64) -> Result<Option<FleetSnapshot>> {
+        let inner = &self.inner;
+        let Ok(cached) = inner.heartbeat_io.grants.0.try_lock() else {
+            return Ok(None);
+        };
+        cached
+            .as_ref()
+            .filter(|grant| grant.reusable(&inner.domain, generation, sample()))
+            .and_then(|grant| grant.authority.as_ref())
+            .map(|(head, token)| inner.snapshot(head.clone(), token.clone()))
+            .transpose()
+    }
+
     async fn service_grant(&self, generation: u64) -> Result<Option<(FleetSnapshot, Sample)>> {
         let inner = &self.inner;
         let mut cached = inner.heartbeat_io.grants.0.lock().await;

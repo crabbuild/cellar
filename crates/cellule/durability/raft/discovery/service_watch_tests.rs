@@ -3,7 +3,7 @@
 //! Real catalog publications and the public watch. No listener sockets or
 //! heartbeats are needed to prove index membership across page boundaries.
 use super::*;
-use crate::raft::fleet_catalog::ServiceSelection;
+use crate::raft::fleet_catalog::{FleetServiceReadMode, ServiceSelection};
 use sha2::{Digest, Sha256};
 
 const WATCH: Duration = Duration::from_secs(5);
@@ -92,6 +92,51 @@ async fn watch_resynchronizes_after_overflow_while_selection_continues() -> Resu
         .await?
         .nodes
         .is_empty());
+    // Prime the actual grant through a withdrawn ID. Walk the whole name
+    // twice. The second pass crosses every boundary without another GET.
+    catalog
+        .open_service_read_grants(&cut, &request(&cut, 3 << 64), TIMEOUT)
+        .await?;
+    let mode = catalog.set_service_read_mode(0, FleetServiceReadMode::Granted)?;
+    let fresh = tokio::sync::Mutex::new(ServiceSelection::default());
+    let first = catalog
+        .select_service_candidates(name.capability_digest(), &fresh, None, 1, WATCH)
+        .await?;
+    ensure!(catalog
+        .granted_service_status(spec(1).node, WATCH, mode.generation)
+        .await?
+        .is_none());
+    domain
+        .run(async {
+            let mut cursor = fresh.lock().await;
+            let mut index = None;
+            for round in 0..2 {
+                let mut seen = BTreeMap::new();
+                if round == 0 {
+                    seen.insert(first[0].0, first[0].1);
+                }
+                let before = catalog.object_traffic().authority.gets;
+                while seen.len() < expected.len() {
+                    ensure!(cursor.hint(&catalog, 2, WATCH).await?.is_none());
+                    let (root, choices) = cursor
+                        .hint(&catalog, 1, WATCH)
+                        .await?
+                        .context("missing granted page")?;
+                    ensure!(*index.get_or_insert(root) == root);
+                    ensure!(
+                        choices.len() == 8 && seen.insert(choices[0].0, choices[0].1).is_none()
+                    );
+                }
+                ensure!(seen == expected);
+                if round == 1 {
+                    ensure!(catalog.object_traffic().authority.gets == before);
+                }
+            }
+            catalog.set_service_read_mode(mode.generation, FleetServiceReadMode::Direct)?;
+            ensure!(cursor.hint(&catalog, 1, WATCH).await?.is_none());
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
     domain.shutdown().await;
     Ok(())
 }

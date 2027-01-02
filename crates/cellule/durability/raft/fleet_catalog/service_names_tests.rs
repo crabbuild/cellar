@@ -159,8 +159,9 @@ async fn bounded_selection_rotates_large_names_and_forgets_replaced_boots() -> a
                 let start = size - 3;
                 cursor.seek = Some(reference[start - 1].0.bytes());
                 for ordinal in start..start + size + 1 {
-                    assert!(cursor.hint(policy, 2).is_none());
-                    let candidates = match cursor.hint(policy, 1) {
+                    let timeout = Duration::from_secs(1);
+                    assert!(cursor.hint(&catalog, 2, timeout).await?.is_none());
+                    let candidates = match cursor.hint(&catalog, 1, timeout).await? {
                         Some((index, choices)) => {
                             assert_eq!(index, [7; 32]);
                             choices

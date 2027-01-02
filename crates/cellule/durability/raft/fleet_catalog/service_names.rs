@@ -53,22 +53,56 @@ fn candidate(entry: FleetEntry) -> Result<Candidate> {
 }
 
 impl ServiceSelection {
-    pub(crate) fn hint(
+    pub(crate) async fn hint(
         &mut self,
-        policy: FleetServiceReadStatus,
+        catalog: &FleetCatalog,
         caller: u64,
-    ) -> Option<([u8; 32], Vec<Candidate>)> {
-        let source = self.source.as_ref()?;
+        timeout: Duration,
+    ) -> Result<Option<([u8; 32], Vec<Candidate>)>> {
+        let Some(source) = self.source.as_ref() else {
+            return Ok(None);
+        };
+        let policy = catalog.service_read_status();
         if !matches!(
             policy.mode,
             FleetServiceReadMode::Configured | FleetServiceReadMode::Granted
         ) || source.generation != policy.generation
             || source.caller != caller
         {
-            return None;
+            return Ok(None);
         }
         let names = source.names;
-        self.next_choices().map(|choices| (names, choices))
+        if let Some(choices) = self.next_choices() {
+            return Ok(Some((names, choices)));
+        }
+        // Only advance an already bound cursor. The immutable name root
+        // belongs to this exact global index. A cold, changed or expired
+        // cut still takes the independent pin/head selection path.
+        if policy.mode != FleetServiceReadMode::Granted {
+            return Ok(None);
+        }
+        let Some(cut) = catalog.cached_service_page_cut(policy.generation)? else {
+            return Ok(None);
+        };
+        if cut.revision() < self.revision || cut.head.service_names != Some(names) {
+            return Ok(None);
+        }
+        let root = self
+            .root
+            .ok_or(FleetCatalogError::Corrupt("service selection root"))?;
+        let choices = catalog
+            .run(
+                timeout,
+                cut.with_service_pages(self.select(catalog, root, cut.discovery_service_count())),
+            )
+            .await?;
+        if catalog.service_read_status().generation != policy.generation {
+            return Err(FleetCatalogError::Conflict);
+        }
+        self.revision = cut.revision();
+        // The normal exact observation must still verify this index before TLS,
+        // even if the grant expired or the service changed while scanning.
+        Ok(Some((names, choices)))
     }
 
     fn next_choices(&mut self) -> Option<Vec<Candidate>> {
