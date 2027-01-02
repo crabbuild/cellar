@@ -77,7 +77,12 @@ where
             .calls
             .clone()
             .try_acquire_owned()
-            .map_err(|_| Failure::refused(Code::ResourceExhausted))?;
+            .map_err(|_| {
+                if let Some(router) = service.dependency.router() {
+                    router.reject();
+                }
+                Failure::refused(Code::ResourceExhausted)
+            })?;
         Ok((
             start.saturating_add(timeout.as_millis() as u64),
             method,

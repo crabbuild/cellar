@@ -58,7 +58,11 @@ impl ServiceGenerator for Generator {
         for method in &service.methods {
             writeln!(out, "fn {}(self: ::std::sync::Arc<Self>, context: ::cellule::sdk::Context, request: {}) -> ::cellule::sdk::rpc::HandlerFuture<{}>;", method.name, method.input_type, method.output_type).expect("writing to a string");
         }
-        writeln!(out, "}}\n#[derive(Clone)]\npub struct {name}Client {{ inner: ::cellule::sdk::rpc::Client }}\nimpl {name}Client {{
+        writeln!(out, "}}\n#[derive(Clone)]\npub struct {name}Client {{ inner: ::cellule::sdk::rpc::Client }}\nimpl ::cellule::sdk::CellApi for {name}Client {{
+            fn bind_cell(context: &::cellule::sdk::Context, binding: &str, name: &str) -> Result<Self, ::cellule::sdk::rpc::Failure> {{
+                Self::bind(context, binding, name)
+            }}
+        }}\nimpl {name}Client {{
             pub fn bind(context: &::cellule::sdk::Context, binding: &str, name: &str) -> Result<Self, ::cellule::sdk::rpc::Failure> {{
                 Ok(Self {{ inner: ::cellule::sdk::rpc::Client::bind(context, binding, name, {contract}()?)? }})
             }}").expect("writing to a string");

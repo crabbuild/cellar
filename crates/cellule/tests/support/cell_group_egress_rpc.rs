@@ -143,7 +143,7 @@ impl Cell for Adapter {
                     "service-rpc".into()
                 }
                 "typed" => {
-                    let client = generated::CounterClient::bind(&context, "CELLS", "target")?;
+                    let client = context.cell_ref::<generated::CounterClient>("CELLS", "target")?;
                     let started = cellule::asyncrt::instant();
                     eprintln!("CG17_TYPED_STEP increment begin");
                     let response = client
@@ -274,7 +274,7 @@ pub(super) async fn run(rooted: bool, minimum: Durability, real_rustfs: bool) ->
         Registry::new(|context, invocation| {
             Box::pin(async move {
                 ensure!(matches!(invocation, Invocation::Fetch(_)));
-                let client = generated::CounterClient::bind(&context, "CELLS", "target")?;
+                let client = context.cell_ref::<generated::CounterClient>("CELLS", "target")?;
                 let read = client.get_count(generated::GetCountRequest {}).await?;
                 ensure!(read.count.context("public typed count")?.value == 7);
                 Ok(Output::Http(

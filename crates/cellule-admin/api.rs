@@ -112,6 +112,19 @@ pub(crate) async fn session(
     )
 }
 
+pub(crate) async fn services(
+    State(console): State<Arc<Console>>,
+    Extension(principal): Extension<Principal>,
+    Path(id): Path<String>,
+    Query(page): Query<PageRequest>,
+) -> Result<
+    Json<cellule::fleet::management::Page<cellule::fleet::management::ServiceReport>>,
+    ApiError,
+> {
+    let client = &fleet(&console, &principal, &id, Permission::MetadataRead)?.client;
+    Ok(Json(client.service_topology(page).await?))
+}
+
 pub(crate) async fn nodes(
     State(console): State<Arc<Console>>,
     Extension(principal): Extension<Principal>,

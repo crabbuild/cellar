@@ -3,6 +3,7 @@
 //! Provisioned names bind the application's namespace and protocol to
 //! the capability granted by the catalog. Candidate lists are advisory.
 use super::*;
+use crate::discovery::routing::{Refusal, Router, ServiceRouting};
 use crate::raft::fleet_catalog::{FleetCatalogError, ServiceSelection};
 use cellule_logic::consensus::{NodeId, ProposalId};
 use futures_util::FutureExt;
@@ -132,12 +133,20 @@ impl FleetServiceWatch {
     }
 }
 
+fn route_key(id: NodeId, boot: ProposalId) -> [u8; 32] {
+    let mut key = [0; 32];
+    key[..16].copy_from_slice(&id.bytes());
+    key[16..].copy_from_slice(&boot.bytes());
+    key
+}
+
 /// One authorized named dependency. Clones share the assignment budget
 /// and candidate cursor. Standalone resolvers start at independent random
 /// positions in the name index, then rotate through the registered boots.
 /// No gossip traffic is required for resolution.
 #[derive(Clone)]
 pub struct FleetNamedService {
+    pub(crate) router: Router,
     catalog: FleetCatalog,
     name: FleetServiceName,
     tls: CallerCredentials,
@@ -197,6 +206,7 @@ impl FleetNamedService {
     ) -> Self {
         let limit = usize::from(max_dials.get());
         Self {
+            router: Default::default(),
             catalog: catalog.owned_client(catalog.service_domain()),
             name,
             tls,
@@ -208,6 +218,12 @@ impl FleetNamedService {
                 queued: AtomicU64::new(0),
             }),
         }
+    }
+
+    /// Configure this dependency before cloning it for concurrent callers.
+    pub fn with_routing(mut self, policy: ServiceRouting) -> Self {
+        self.router = Router::new(&policy);
+        self
     }
 
     pub fn watch(&self) -> FleetServiceWatch {
@@ -262,7 +278,7 @@ impl FleetNamedService {
     /// Only a missing or explicitly unready target permits another attempt.
     /// Return `Overloaded` immediately when all dial slots are occupied.
     pub async fn connect(&self, timeout: Duration) -> Result<FleetServiceConnection, Error> {
-        self.connect_observed(timeout, None).await
+        self.connect_observed(timeout, None, &[]).await
     }
 
     /// Wait for a dial slot within the same deadline as resolution and TLS.
@@ -270,7 +286,7 @@ impl FleetNamedService {
     /// A full queue returns `Overloaded`. Dropping the future cancels the wait.
     /// Credentials and candidates are selected only after admission.
     pub async fn connect_queued(&self, timeout: Duration) -> Result<FleetServiceConnection, Error> {
-        self.dial(timeout, None, true).await
+        self.dial(timeout, None, &[], true).await
     }
 
     /// Cumulative entries into the shared dial queue, including waits that
@@ -283,14 +299,16 @@ impl FleetNamedService {
         &self,
         timeout: Duration,
         observer: Option<&crate::raft::discovery::FleetServiceBoot>,
+        excluded: &[(NodeId, ProposalId)],
     ) -> Result<FleetServiceConnection, Error> {
-        self.dial(timeout, observer, false).await
+        self.dial(timeout, observer, excluded, false).await
     }
 
     async fn dial(
         &self,
         timeout: Duration,
         observer: Option<&crate::raft::discovery::FleetServiceBoot>,
+        excluded: &[(NodeId, ProposalId)],
         queue: bool,
     ) -> Result<FleetServiceConnection, Error> {
         if timeout < Duration::from_millis(1) || timeout > LIMIT {
@@ -301,22 +319,23 @@ impl FleetNamedService {
             .run(async {
                 let end = asyncrt::mono_ms().saturating_add(timeout.as_millis() as u64);
                 asyncrt::timeout_at(end, async {
+                    let overloaded = || {
+                        self.router.reject();
+                        Error::Overloaded
+                    };
                     let _permit = match self.dials.active.try_acquire() {
                         Ok(permit) => permit,
                         Err(_) if queue => {
-                            let _ticket = self
-                                .dials
-                                .waiting
-                                .try_acquire()
-                                .map_err(|_| Error::Overloaded)?;
+                            let _ticket =
+                                self.dials.waiting.try_acquire().map_err(|_| overloaded())?;
                             self.dials.queued.fetch_add(1, Ordering::Relaxed);
                             self.dials
                                 .active
                                 .acquire()
                                 .await
-                                .map_err(|_| Error::Overloaded)?
+                                .map_err(|_| overloaded())?
                         }
-                        Err(_) => return Err(Error::Overloaded),
+                        Err(_) => return Err(overloaded()),
                     };
                     // A late wakeup can deliver both the slot and the timer.
                     if asyncrt::mono_ms() >= end {
@@ -326,7 +345,8 @@ impl FleetNamedService {
                         .checkout(|credentials, generation| {
                             // Keep page scans and exact dials behind one Send
                             // boundary for downstream application futures.
-                            self.assign(credentials, generation, observer, end).boxed()
+                            self.assign(credentials, generation, observer, excluded, end)
+                                .boxed()
                         })
                         .await
                 })
@@ -342,6 +362,7 @@ impl FleetNamedService {
         credentials: FleetServiceCredentials,
         generation: u64,
         observer: Option<&crate::raft::discovery::FleetServiceBoot>,
+        excluded: &[(NodeId, ProposalId)],
         end: u64,
     ) -> Result<FleetServiceConnection, Error> {
         let remaining = || {
@@ -386,12 +407,26 @@ impl FleetNamedService {
             if candidates.is_empty() {
                 return Err(Error::NotFound);
             }
-            // Preserve fair first choices across partitions. Only rank
-            // the remaining catalog candidates for a pre-dispatch retry.
+            // Keep the rotating first choice for ties. Group retries must
+            // exclude attempted boots even when the page came from a relay.
             if let Some(boot) = observer {
                 boot.monitor.prefer_observed(&mut candidates[1..]);
             }
+            candidates.retain(|pair| !excluded.contains(pair));
+            candidates.sort_by_cached_key(|&(id, boot)| {
+                self.router
+                    .rank(&hex::encode(id.bytes()), route_key(id, boot))
+            });
+            let mut busy = false;
             for (id, boot) in candidates {
+                let mut permit = match self.router.admit(route_key(id, boot), asyncrt::mono_ms()) {
+                    Ok(permit) => permit,
+                    Err(Refusal::Busy) => {
+                        busy = true;
+                        continue;
+                    }
+                    Err(Refusal::Open) => continue,
+                };
                 let mut resolver = FleetServiceResolver::new(
                     &self.catalog,
                     id,
@@ -412,13 +447,30 @@ impl FleetNamedService {
                     .connect_boot(remaining()?, Some(boot), index.take())
                     .await
                 {
-                    Ok(Some(connection)) => return Ok(connection),
+                    Ok(Some(mut connection)) => {
+                        permit.verified();
+                        connection.assignment = Some(permit);
+                        return Ok(connection);
+                    }
                     Ok(None) => continue 'select,
-                    Err(Error::NotFound | Error::NotReady) => continue,
+                    Err(Error::NotFound | Error::NotReady) => permit.failed(asyncrt::mono_ms()),
+                    Err(error @ (Error::Transport(_) | Error::Deadline)) => {
+                        permit.failed(asyncrt::mono_ms());
+                        return Err(error);
+                    }
                     Err(error) => return Err(error),
                 }
             }
-            return Err(Error::NotReady);
+            // A page with only excluded, busy or isolated boots may have
+            // missed a new registration. Refresh once without opening TLS.
+            if index.is_some() {
+                continue 'select;
+            }
+            return Err(if busy {
+                Error::Overloaded
+            } else {
+                Error::NotReady
+            });
         }
     }
 }

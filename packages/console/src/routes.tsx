@@ -21,6 +21,7 @@ const Outboxes = lazy(() => import("@/pages/outboxes"))
 const EventStreamWorkspace = lazy(() => import("@/pages/event-stream"))
 const Workspace = lazy(() => import("@/pages/workspace"))
 const Filesystem = lazy(() => import("@/pages/filesystem"))
+const Services = lazy(() => import("@/pages/services"))
 const RaftTopology = lazy(() => import("@/pages/raft-topology"))
 const RaftNodes = lazy(() => import("@/pages/raft-nodes"))
 const RaftOperations = lazy(() => import("@/pages/raft-operations"))
@@ -51,6 +52,7 @@ export const router = createBrowserRouter([
         errorElement: <RouteError />,
         children: [
           { index: true, element: <Navigate replace to="overview" /> },
+          { path: "services", element: <Services /> },
           { path: "overview", element: <Overview /> },
           {
             path: "nodes",

@@ -293,6 +293,30 @@ async fn scaled_calls(f: Fixture) -> Result<()> {
     let first_choice = inventory.reserve(order("r2")).await?.instance;
     let next_choice = inventory.reserve(order("r3")).await?.instance;
     ensure!(first_choice != next_choice);
+    // A local assignment can spill over to a remote peer, but a full
+    // dependency cannot admit another request. Dropping restores capacity.
+    let routed = cellule::sdk::FleetNamedService::new(
+        &f.catalog,
+        Service::<InventoryService>::name("commerce", "inventory")?,
+        hosts.caller.clone(),
+        NonZeroU16::MIN,
+    )
+    .with_routing(
+        cellule::sdk::ServiceRouting::default()
+            .prefer_zone([hex::encode([2; 16])])
+            .per_endpoint(NonZeroU16::MIN),
+    );
+    let local = routed.connect(TIMEOUT).await?;
+    ensure!(local.endpoint.node == a.boot().unwrap().node);
+    let remote = routed.clone().connect(TIMEOUT).await?;
+    ensure!(remote.endpoint.node == b.boot().unwrap().node);
+    ensure!(matches!(
+        routed.connect(TIMEOUT).await,
+        Err(cellule::sdk::FleetServiceDialError::Overloaded)
+    ));
+    drop(local);
+    ensure!(routed.connect(TIMEOUT).await?.endpoint.node == a.boot().unwrap().node);
+    drop(remote);
     a.set_ready(false)?;
     ensure!(inventory.reserve(order("r4")).await?.instance == "two");
     a.shutdown().await?;

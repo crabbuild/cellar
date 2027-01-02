@@ -106,7 +106,7 @@ impl rpc::prost::Message for SlowResponse {
 }
 
 fn application() -> Result<Arc<dyn Application>> {
-    let retained: Arc<Mutex<Option<CounterClient>>> = Arc::new(Mutex::new(None));
+    let retained: Arc<Mutex<Option<CellRef<CounterClient>>>> = Arc::new(Mutex::new(None));
     let constructors = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let factory_count = constructors.clone();
     let contract = Arc::new(rpc::Contract::from_descriptor(
@@ -125,7 +125,8 @@ fn application() -> Result<Arc<dyn Application>> {
         Box::pin(async move {
             let Invocation::Fetch(request) = invocation else { anyhow::bail!("expected HTTP ingress"); };
             let url = url::Url::parse(&request.url)?;
-            let counter = CounterClient::bind(&context, "COUNTERS", "alice")?;
+            assert!(context.cell_ref::<CounterClient>("UNDECLARED", "alice").is_err());
+            let counter: CellRef<CounterClient> = context.cell_ref("COUNTERS", "alice")?;
             let value = match url.path() {
                 "/client-limits" => {
                     LIMIT_PROBE_ENCODED.store(false, std::sync::atomic::Ordering::SeqCst);

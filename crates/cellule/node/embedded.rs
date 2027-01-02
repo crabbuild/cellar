@@ -404,6 +404,7 @@ pub struct Node {
     fleet_bucket: Option<Bucket>,
     lease_listener: Option<LeaseListener>,
     fleet_services: Option<crate::discovery::bindings::Host>,
+    pending_fleet_services: Option<crate::discovery::bindings::Host>,
     app: AppHandle,
     info: NodeInfo,
     command: mpsc::UnboundedSender<ShutdownMode>,
@@ -817,6 +818,7 @@ impl Node {
             fleet_bucket,
             lease_listener: None,
             fleet_services: None,
+            pending_fleet_services: None,
             app,
             info,
             command,
@@ -895,19 +897,29 @@ impl Node {
             .fleet_bucket
             .clone()
             .context("Fleet services require a Fleet bucket")?;
-        if let Some(host) = &mut self.fleet_services {
-            self.domain.run(host.stop()).await??;
-            self.fleet_services = None;
-        }
+        self.retire_fleet_services().await?;
         if let Some(config) = config {
-            let start = crate::discovery::bindings::Host::start(bucket, self.app.clone(), config);
-            self.fleet_services = Some(
-                self.domain
-                    .run(async {
-                        crate::asyncrt::timeout(Duration::from_secs(15), Box::pin(start)).await?
-                    })
-                    .await??,
+            let start = crate::discovery::bindings::Host::start(
+                bucket,
+                self.app.clone(),
+                config,
+                &mut self.pending_fleet_services,
             );
+            let result = self
+                .domain
+                .run(async {
+                    crate::asyncrt::timeout(Duration::from_secs(15), Box::pin(start)).await?
+                })
+                .await?;
+            if let Err(error) = result {
+                if let Err(cleanup) = self.retire_fleet_services().await {
+                    return Err(error.context(format!(
+                        "Fleet startup failed and withdrawal is pending ({cleanup:#})"
+                    )));
+                }
+                return Err(error);
+            }
+            self.fleet_services = self.pending_fleet_services.take();
         }
         Ok(())
     }
@@ -1159,8 +1171,11 @@ impl Node {
     }
 
     async fn retire_fleet_services(&mut self) -> anyhow::Result<()> {
-        if self.fleet_services.is_some() {
-            self.set_fleet_services(None).await?;
+        for slot in [&mut self.fleet_services, &mut self.pending_fleet_services] {
+            if let Some(host) = slot {
+                self.domain.run(host.stop()).await??;
+                *slot = None;
+            }
         }
         Ok(())
     }

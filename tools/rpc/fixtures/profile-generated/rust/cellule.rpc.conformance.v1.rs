@@ -566,6 +566,16 @@ pub struct ProfileClient {
     inner: ::cellule::sdk::rpc::Client,
 }
 
+impl ::cellule::sdk::CellApi for ProfileClient {
+    fn bind_cell(
+        context: &::cellule::sdk::Context,
+        binding: &str,
+        name: &str,
+    ) -> Result<Self, ::cellule::sdk::rpc::Failure> {
+        Self::bind(context, binding, name)
+    }
+}
+
 impl ProfileClient {
     pub fn bind(
         context: &::cellule::sdk::Context,

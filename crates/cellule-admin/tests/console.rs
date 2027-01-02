@@ -207,6 +207,19 @@ async fn get(app: &Router, path: &str) -> (StatusCode, Value) {
 #[tokio::test]
 async fn inventory_is_paged_and_fleet_permissions_apply_before_lookup() {
     let (_dir, app, domain) = fixture().await;
+    let (status, reports) = get(&app, "/api/v1/fleets/alpha/services").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(reports["items"], serde_json::json!([]));
+    assert_eq!(
+        get(&app, "/api/v1/fleets/beta/services").await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        get(&app, "/api/v1/fleets/alpha/services?cursor=../")
+            .await
+            .0,
+        StatusCode::BAD_REQUEST
+    );
     let (status, page) = get(&app, "/api/v1/fleets/alpha/cells?limit=2").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(page["items"].as_array().unwrap().len(), 2);

@@ -10,6 +10,7 @@ pub(crate) mod exchange;
 pub(crate) mod hints;
 mod identity;
 pub(crate) mod observer;
+pub(crate) mod routing;
 pub(crate) mod runtime;
 pub(crate) mod seeds;
 pub(crate) mod tls;
