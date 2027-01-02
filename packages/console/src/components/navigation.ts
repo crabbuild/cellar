@@ -12,6 +12,7 @@ import {
   Layers3,
   LayoutDashboard,
   Network,
+  RadioTower,
   Radio,
   Send,
   Server,
@@ -42,6 +43,7 @@ const groups: NavigationGroup[] = [
     links: [
       { path: "overview", label: "Overview", icon: LayoutDashboard },
       { path: "applications", label: "Applications", icon: Blocks },
+      { path: "services", label: "Services", icon: RadioTower },
       { path: "nodes", label: "Nodes", icon: Server },
       { path: "cells", label: "Cells", icon: Box },
     ],

@@ -10,6 +10,17 @@ The console is a separate process with its own credentials. It reads fleet metad
 from the bucket, and asks the owning node for anything inside a cell. It never opens a
 cell's database.
 
+The **Services** page reads opt-in [application reports](../../crates/cellule/fleet/management/services.rs)
+with `metadata_read`. On the application host, call
+`client.report_services("orders-west-1", &app).await?` on a timer, for example
+every 20 seconds. Use a unique stable reporter per application and the same
+fleet bucket as the console. Keep reporting failures independent of serving.
+
+Reports become stale after one minute. Each page shows declared dependencies,
+local readiness, verified assignments, dial failures, backpressure and open
+circuits. An edge describes a dependency shared by the reporting application.
+Reports cannot authorize a connection or establish that a write committed.
+
 ![The browser holds a token in memory and calls the console API. The API checks origin and grants, then sends a signed request to the cell owner, which reads or changes the cell's SQLite database. The API also reads fleet metadata and writes intents and receipts to its own audit database.](../diagrams/management-requests.svg)
 
 ## How a change is made

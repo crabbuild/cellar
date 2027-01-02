@@ -3101,3 +3101,55 @@ test("Raft automation hold requires review and keeps rebalance disabled", async 
   await expect(probes).toContainText("Verified 65 seconds")
   await expect(begin).toBeDisabled()
 })
+
+test("service topology distinguishes stale reports and open circuits", async ({
+  page,
+}) => {
+  const entry = {
+    namespace: "commerce",
+    managed: false,
+    instances: [{ service: "orders", ready: true }],
+    dependencies: {
+      inventory: {
+        verified: 41,
+        failed: 3,
+        skipped: 2,
+        rejected: 6,
+        in_flight: 0,
+        circuits: 1,
+      },
+    },
+  }
+  await page.route("**/fleets/main/services?*", (route) =>
+    route.fulfill({
+      json: pageOf([
+        {
+          reporter: "orders-a",
+          updated_ms: now,
+          stale: false,
+          observation: entry,
+        },
+        {
+          reporter: "payments-b",
+          updated_ms: now - 90000,
+          stale: true,
+          observation: {
+            ...entry,
+            managed: true,
+            instances: [{ service: "payments", ready: true }],
+          },
+        },
+      ]),
+    })
+  )
+  await page.getByRole("link", { name: "Services", exact: true }).click()
+  await expect(page.getByText("1 open", { exact: true })).toBeVisible()
+  await expect(
+    page.getByRole("cell", { name: "41", exact: true })
+  ).toBeVisible()
+  await page.getByRole("button", { name: "payments-b" }).click()
+  await expect(page.getByText(/current health unknown/)).toBeVisible()
+  await expect(page.getByText("1 open", { exact: true })).toHaveCount(0)
+  await page.getByLabel("Filter reports on this page").fill("orders")
+  await expect(page.getByRole("button", { name: "payments-b" })).toHaveCount(0)
+})
