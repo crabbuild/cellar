@@ -35,7 +35,7 @@ impl Host {
             asyncrt::sleep(Duration::from_millis(25)).await;
         }
         let local = Process::for_node(&app)?;
-        local.verify(&bucket).await?;
+        local.verify((&bucket).into()).await?;
         let scope = |target: &str| {
             app.peer_auth.raft_tag(
                 ALPN,
@@ -63,6 +63,7 @@ impl Host {
             imports.insert(
                 target.clone(),
                 Import {
+                    hints: Default::default(),
                     router: config
                         .routers
                         .get(&target)
@@ -123,6 +124,7 @@ impl Host {
             "empty Fleet service configuration"
         );
         let directory = Arc::new(Directory {
+            reads: reads::Pool::new(config.routing),
             split_depth: config.split_depth,
             limit: config.limit,
             drain: config.drain,
@@ -197,7 +199,7 @@ impl Host {
             // must leave enough information for a subsequent withdrawal.
             *instance.published.write() = Some(row.clone());
             self.directory.change(&row, true).await?;
-            row.confirm(&self.directory.bucket).await?;
+            row.confirm((&self.directory.bucket).into()).await?;
             self.directory.check()?;
             instance.active.store(true, Ordering::Release);
         } else {

@@ -78,6 +78,16 @@ impl StoreConfig {
         &self,
         retry: Option<object_store::RetryConfig>,
     ) -> Result<Arc<dyn ObjectStore>> {
+        Ok(Arc::new(PrefixStore::new(
+            self.client(retry)?,
+            Path::parse(&self.prefix)?,
+        )))
+    }
+
+    pub(crate) fn client(
+        &self,
+        retry: Option<object_store::RetryConfig>,
+    ) -> Result<object_store::aws::AmazonS3> {
         let mut builder = AmazonS3Builder::new()
             .with_bucket_name(&self.bucket)
             .with_endpoint(&self.endpoint)
@@ -89,9 +99,6 @@ impl StoreConfig {
         if let Some(retry) = retry {
             builder = builder.with_retry(retry);
         }
-        Ok(Arc::new(PrefixStore::new(
-            builder.build()?,
-            Path::parse(&self.prefix)?,
-        )))
+        Ok(builder.build()?)
     }
 }

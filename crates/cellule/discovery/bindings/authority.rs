@@ -4,12 +4,13 @@
 //! extends a lease. A reader proves the exact row and lease again at use.
 use super::*;
 use ed25519_dalek::{Signature, VerifyingKey};
+use reads::Read;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 pub(super) const SHARDS: usize = 8;
 const ROWS: usize = 64;
-const BYTES: usize = 64 * 1024;
+pub(super) const BYTES: usize = 64 * 1024;
 
 #[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
 pub(super) struct Process {
@@ -81,24 +82,24 @@ impl Process {
         Ok(())
     }
 
-    async fn lease(&self, bucket: &Bucket) -> Result<Option<ownership_store::NodeLeaseWire>> {
+    async fn lease(&self, bucket: Read<'_>) -> Result<Option<ownership_store::NodeLeaseWire>> {
         crate::machine::validate_node_name(&self.node)?;
         bucket
-            .get_bounded(&format!("nodes/{}.json", self.node), BYTES)
+            .get(&format!("nodes/{}.json", self.node))
             .await?
             .map(|(bytes, _)| serde_json::from_slice(&bytes).map_err(Into::into))
             .transpose()
     }
 
     async fn obsolete(&self, bucket: &Bucket) -> Result<bool> {
-        let Some(lease) = self.lease(bucket).await? else {
+        let Some(lease) = self.lease(bucket.into()).await? else {
             return Ok(true);
         };
         ensure!(lease.node == self.node, "incorrect Fleet lease key");
         Ok(lease.generation != self.generation || lease.expires_ms <= ownership_store::now_ms())
     }
 
-    pub(super) async fn verify(&self, bucket: &Bucket) -> Result<Deadline> {
+    pub(super) async fn verify(&self, bucket: Read<'_>) -> Result<Deadline> {
         let mono = asyncrt::mono_ms();
         let wall = ownership_store::now_ms();
         let lease = self
@@ -204,7 +205,7 @@ impl Row {
         )
     }
 
-    pub(super) async fn confirm(&self, bucket: &Bucket) -> Result<Deadline> {
+    pub(super) async fn confirm(&self, bucket: Read<'_>) -> Result<Deadline> {
         let end = &self.endpoint;
         ensure!(end.unexpired(), "expired Fleet workload");
         let (_, page, _) = locate(bucket, end.scope, end.route(), false).await?;
@@ -262,8 +263,8 @@ enum Page {
     Branch { branch: bool },
 }
 
-async fn read(bucket: &Bucket, scope: Pin, part: Partition) -> Result<(Page, Option<String>)> {
-    let Some((bytes, token)) = bucket.get_bounded(&part.key(scope), BYTES).await? else {
+async fn read(bucket: Read<'_>, scope: Pin, part: Partition) -> Result<(Page, Option<String>)> {
+    let Some((bytes, token)) = bucket.get(&part.key(scope)).await? else {
         ensure!(part.depth == 0, "missing Fleet service child");
         return Ok((Page::Leaf(vec![]), None));
     };
@@ -316,7 +317,7 @@ async fn finish_split(
 }
 
 async fn locate(
-    bucket: &Bucket,
+    bucket: Read<'_>,
     scope: Pin,
     route: usize,
     write: bool,
@@ -329,7 +330,7 @@ async fn locate(
             Page::Frozen { split } if !write => return Ok((part, split, token)),
             Page::Frozen { split } => {
                 finish_split(
-                    bucket,
+                    bucket.bucket,
                     scope,
                     part,
                     &split,
@@ -348,11 +349,11 @@ impl Directory {
         let end = &row.endpoint;
         for _ in 0..8 + MAX_DEPTH {
             let (part, mut page, token) =
-                locate(&self.bucket, end.scope, end.route(), true).await?;
+                locate((&self.bucket).into(), end.scope, end.route(), true).await?;
             let path = part.key(end.scope);
             if publish {
                 self.check()?;
-                self.local.verify(&self.bucket).await?;
+                self.local.verify((&self.bucket).into()).await?;
                 if page.contains(row) {
                     return Ok(());
                 }
@@ -384,7 +385,7 @@ impl Directory {
                             i += 1
                         }
                     }
-                    self.local.verify(&self.bucket).await?;
+                    self.local.verify((&self.bucket).into()).await?;
                     if page.len() > ROWS || serde_json::to_vec(&page)?.len() > LEAF_BYTES {
                         ensure!(
                             part.depth < self.split_depth,
@@ -412,7 +413,7 @@ impl Directory {
                 Ok(None) => continue,
                 Err(error) => {
                     let (_, actual, _) =
-                        locate(&self.bucket, end.scope, end.route(), false).await?;
+                        locate((&self.bucket).into(), end.scope, end.route(), false).await?;
                     if actual.contains(row) == publish {
                         return Ok(());
                     }
@@ -424,23 +425,53 @@ impl Directory {
     }
 }
 
+pub(super) struct Hint {
+    until: u64,
+    rows: Arc<Vec<Row>>,
+}
+
 impl Import {
+    pub(super) fn invalidate(&self, row: &Row) {
+        self.hints[row.endpoint.route() % SHARDS].lock().take();
+    }
+
     // Explore siblings after scale-in removes the preferred leaf. A
     // deadline, page budget and separate dial budget limit negative lookups.
     pub(super) async fn page(
         &self,
-        bucket: &Bucket,
+        directory: &Directory,
         shard: usize,
         budget: &mut usize,
     ) -> Result<Vec<Row>> {
         let turn = self.offsets[shard].fetch_add(1, Ordering::Relaxed);
+        let started = asyncrt::mono_ms();
+        let reuse = directory.reads.policy.reuse;
+        if reuse {
+            let hint = self.hints[shard]
+                .lock()
+                .as_ref()
+                .filter(|hint| started < hint.until)
+                .map(|hint| hint.rows.clone());
+            if let Some(hint) = hint {
+                if hint.iter().all(|row| row.endpoint.unexpired()) {
+                    let mut rows = (*hint).clone();
+                    rows.rotate_left(turn % hint.len());
+                    directory.reads.policy.traffic.lock().candidate_hits += 1;
+                    return Ok(rows);
+                }
+            }
+        }
+        let bucket = directory.reader(reads::Phase::Selection, self.scope);
         let mut stack = vec![Partition::root(shard)];
         while let Some(part) = stack.pop() {
             if *budget == 0 {
                 break;
             }
             *budget -= 1;
-            let mut rows = match read(bucket, self.scope, part).await?.0 {
+            let page = read(bucket, self.scope, part).await?.0;
+            // Never pin a branch to one child or remember an empty page.
+            let cacheable = reuse && part.depth == 0 && matches!(page, Page::Leaf(_));
+            let mut rows = match page {
                 Page::Branch { .. } => {
                     let right = (turn >> part.depth) & 1 != 0;
                     stack.push(part.child(!right));
@@ -451,6 +482,12 @@ impl Import {
             };
             rows.retain(|r| r.endpoint.unexpired() && self.providers.candidate(&r.endpoint));
             if !rows.is_empty() {
+                if cacheable && rows.iter().all(|row| row.authenticate().is_ok()) {
+                    *self.hints[shard].lock() = Some(Hint {
+                        until: started.saturating_add(1000),
+                        rows: Arc::new(rows.clone()),
+                    });
+                }
                 let index = (turn >> part.depth) % rows.len();
                 rows.rotate_left(index);
                 return Ok(rows);
@@ -509,7 +546,7 @@ impl Directory {
             let rows = if let Some(rows) = cached {
                 rows
             } else {
-                let (page, token) = read(&self.bucket, import.scope, part).await?;
+                let (page, token) = read((&self.bucket).into(), import.scope, part).await?;
                 cache.leaves.remove(&part);
                 let rows = match page {
                     Page::Branch { .. } => {
@@ -548,7 +585,7 @@ impl Directory {
                     if process.obsolete(&self.bucket).await? {
                         continue;
                     }
-                    process.verify(&self.bucket).await?;
+                    process.verify((&self.bucket).into()).await?;
                     leases.insert(process.node.clone(), process.clone());
                 }
                 snapshot.insert((process.node.clone(), end.instance.clone()), digest(row)?);

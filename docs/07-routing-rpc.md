@@ -101,6 +101,20 @@ The call stays on the deployment that the caller started on. If that deployment 
 longer loaded, Cellule refuses the call instead of sending it to a newer one. See
 [team services](../examples/team-services/README.md).
 
+On distributed bindings, `ServiceRouting::reuse_candidates(true)` lets callers
+rotate through positive hints for up to one second. New endpoints can take that
+long to appear. Managed direct and shadow modes bypass hints. Ordinary Fleet
+caches only unsplit roots. Watches always refresh independently.
+
+Use `coalesce_fleet_reads(true)` on both Fleet peers to group reads of the same
+object within one handshake phase. Overlapping calls can wait one millisecond per read.
+Individual checks still enforce identity, publication, lease expiry and readiness.
+Both options default to off.
+
+Compare `fleet_assignment_traffic()` across clones of one policy and
+`FleetCatalog::object_traffic().activity.named_selection` for managed calls.
+These count adapter attempts. Measure HTTP retries separately.
+
 ## Call through a typed contract
 
 With [typed RPC](design/typed-rpc.md) you describe methods once in Protobuf and generate

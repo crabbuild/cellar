@@ -20,6 +20,8 @@ mod fixture;
 #[allow(dead_code, clippy::disallowed_methods)]
 #[path = "node_fixture.rs"]
 mod node_fixture;
+#[path = "raft_service_reads.rs"]
+mod reads;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn fleet_node_drains_admitted_rpc_and_retires_registration() -> Result<()> {
@@ -237,8 +239,14 @@ async fn leased_node(
     core: &node_fixture::Executor,
     bucket: Bucket,
 ) -> Result<Node> {
-    let (config, services) =
+    let remote = bucket.backend() == cellule::bucket::StorageBackend::S3;
+    let (mut config, services) =
         node_fixture::inputs(name, &root.join(name), core, Some(bucket), 0).await?;
+    if remote {
+        node_fixture::use_remote_store_lease(&mut config);
+        config.maintenance.fleet_sample_period =
+            NodeMaintenancePolicy::default().fleet_sample_period;
+    }
     let apps = CompiledApplications::default().register("embedded-node", "test", || {
         Ok(Arc::new(Registry::new(|_, _| {
             Box::pin(async { Ok(Output::Done) })

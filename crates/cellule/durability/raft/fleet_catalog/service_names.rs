@@ -26,6 +26,7 @@ pub(crate) struct ServiceSelection {
     offset: usize,
     remaining: usize,
     complete: bool,
+    hint: Option<(u64, u64)>,
 }
 
 fn candidate(entry: FleetEntry) -> Result<Candidate> {
@@ -42,6 +43,29 @@ fn candidate(entry: FleetEntry) -> Result<Candidate> {
 }
 
 impl ServiceSelection {
+    pub(crate) fn invalidate(&mut self) {
+        self.hint = None;
+    }
+
+    fn take(&mut self) -> Vec<Candidate> {
+        if self.complete && self.remaining == 0 {
+            self.offset = 0;
+            self.remaining = self.page.len();
+        }
+        let choices = self
+            .page
+            .iter()
+            .cycle()
+            .skip(self.offset)
+            .take(ATTEMPTS.min(self.page.len()))
+            .copied()
+            .collect();
+        self.last = Some(self.page[self.offset].0);
+        self.offset += 1;
+        self.remaining -= 1;
+        choices
+    }
+
     async fn select(
         &mut self,
         catalog: &FleetCatalog,
@@ -99,18 +123,7 @@ impl ServiceSelection {
             self.offset = 0;
             self.remaining = remaining;
         }
-        let choices = self
-            .page
-            .iter()
-            .cycle()
-            .skip(self.offset)
-            .take(ATTEMPTS.min(self.page.len()))
-            .copied()
-            .collect();
-        self.last = Some(self.page[self.offset].0);
-        self.offset += 1;
-        self.remaining -= 1;
-        Ok(choices)
+        Ok(self.take())
     }
 }
 
@@ -120,26 +133,53 @@ impl FleetCatalog {
         capability: [u8; 32],
         selection: &tokio::sync::Mutex<ServiceSelection>,
         observer: Option<NodeId>,
+        reuse: bool,
         timeout: Duration,
     ) -> Result<Vec<Candidate>> {
-        self.run(timeout, async {
-            let cut = self.inner.current().await?;
-            cut.with_service_pages(async {
-                let Some(root) = self.name_root(&cut.head, &hex::encode(capability)).await? else {
-                    return Ok(Vec::new());
-                };
-                let mut selection = selection.lock().await;
-                if selection.root.is_none() {
-                    // The index hashes the seek key. Independent callers begin
-                    // at different positions even after a simultaneous restart.
-                    selection.last = observer;
+        self.run(
+            timeout,
+            crate::bucket::CatalogPurpose::NamedSelection.during(async {
+                let status = self.service_read_status();
+                let reuse = reuse
+                    && matches!(
+                        status.mode,
+                        FleetServiceReadMode::Configured | FleetServiceReadMode::Granted
+                    );
+                let started = crate::asyncrt::mono_ms();
+                if reuse {
+                    let mut cursor = selection.lock().await;
+                    if cursor.hint.is_some_and(|(until, generation)| {
+                        generation == status.generation && crate::asyncrt::mono_ms() < until
+                    }) && (cursor.complete || cursor.remaining > 0)
+                    {
+                        return Ok(cursor.take());
+                    }
+                    cursor.invalidate();
                 }
-                selection
-                    .select(self, root, cut.discovery_service_count())
-                    .await
-            })
-            .await
-        })
+                let cut = self.inner.current().await?;
+                cut.with_service_pages(async {
+                    let Some(root) = self.name_root(&cut.head, &hex::encode(capability)).await?
+                    else {
+                        return Ok(Vec::new());
+                    };
+                    let mut selection = selection.lock().await;
+                    if selection.root.is_none() {
+                        // The index hashes the seek key. Independent callers begin
+                        // at different positions even after a simultaneous restart.
+                        selection.last = observer;
+                    }
+                    selection.invalidate();
+                    let result = selection
+                        .select(self, root, cut.discovery_service_count())
+                        .await?;
+                    if reuse {
+                        selection.hint = Some((started.saturating_add(1000), status.generation));
+                    }
+                    Ok(result)
+                })
+                .await
+            }),
+        )
         .await
     }
 

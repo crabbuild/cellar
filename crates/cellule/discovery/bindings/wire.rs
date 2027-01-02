@@ -5,6 +5,7 @@
 use super::*;
 use crate::engine_api::{HttpChunkStream, HttpResponse, RequestBody, ServiceFetch};
 use crate::WorkerRpcOperation;
+use reads::Phase;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::{
@@ -155,7 +156,10 @@ impl Directory {
     async fn connect(&self, row: &Row) -> Result<tokio_rustls::client::TlsStream<TcpStream>> {
         row.authenticate()?;
         let end = &row.endpoint;
-        let before = end.process.verify(&self.bucket).await?;
+        let before = end
+            .process
+            .verify(self.reader(Phase::BeforeDial, end.scope))
+            .await?;
         let name = rustls::pki_types::ServerName::try_from(end.name.clone())?;
         let socket = TcpStream::connect(end.address).await?;
         socket.set_nodelay(true)?;
@@ -180,8 +184,9 @@ impl Directory {
         stream.read_exact(&mut answer).await?;
         end.process
             .authenticate(&("provider", channel, row, &self.local), &answer)?;
-        let current = row.confirm(&self.bucket).await?;
-        self.local.verify(&self.bucket).await?.check()?;
+        let confirm = self.reader(Phase::Confirmation, end.scope);
+        let current = row.confirm(confirm).await?;
+        self.local.verify(confirm).await?.check()?;
         current.check()?;
         before.check()?;
         self.check()?;
@@ -207,7 +212,7 @@ impl Directory {
         let mut sample = Vec::new();
         for offset in 0..authority::SHARDS {
             let shard = start.wrapping_add(offset) % authority::SHARDS;
-            if let Ok(page) = import.page(&self.bucket, shard, &mut budget).await {
+            if let Ok(page) = import.page(self, shard, &mut budget).await {
                 sample.extend(page);
             }
             // With locality enabled compare across the bounded sample of
@@ -235,12 +240,14 @@ impl Directory {
                     asyncrt::timeout(Duration::from_secs(1), self.connect(&row)).await
                 {
                     assignment.verified();
+                    self.reads.policy.traffic.lock().verified_assignments += 1;
                     return Ok(Assignment {
                         stream,
                         permits: (assignment, global, dependency),
                     });
                 }
                 assignment.failed(asyncrt::mono_ms());
+                import.invalidate(&row);
                 ensure!(attempts < 8, Error::Unavailable);
             }
             if budget == 0 {
@@ -409,8 +416,9 @@ impl Directory {
             &hex::decode(signature)?,
         )?;
         let _slot = instance.slots.try_acquire()?;
-        let provider = row.confirm(&self.bucket).await?;
-        let consumer = caller.verify(&self.bucket).await?;
+        let challenge = self.phase_reader(Phase::Challenge, row.endpoint.scope, &instance.slots);
+        let provider = row.confirm(challenge).await?;
+        let consumer = caller.verify(challenge).await?;
         let proof = authority::sign(&("provider", channel, &row, &caller))?;
         provider.check()?;
         consumer.check()?;
@@ -425,8 +433,9 @@ impl Directory {
             Handler::Protobuf(_) => None,
         };
         let admission = async {
-            let provider_now = row.confirm(&self.bucket).await?;
-            caller.verify(&self.bucket).await?.check()?;
+            let admit = self.phase_reader(Phase::Admission, row.endpoint.scope, &instance.slots);
+            let provider_now = row.confirm(admit).await?;
+            caller.verify(admit).await?.check()?;
             provider_now.check()?;
             provider.check()?;
             consumer.check()?;

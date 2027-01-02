@@ -133,6 +133,7 @@ impl Control {
 }
 
 struct Supervisor {
+    routing: ServiceRouting,
     routers: BTreeMap<String, Router>,
     platform: Platform,
     identity: WorkloadIdentity,
@@ -179,7 +180,7 @@ impl Supervisor {
             .domain_token()
             .context("workload domain closed")?;
         let deadline = asyncrt::mono_ms().saturating_add(ttl);
-        let mut config = FleetServiceBindings::new(grant.credentials);
+        let mut config = FleetServiceBindings::new(grant.credentials).routing(self.routing.clone());
         config.routers.clone_from(&self.routers);
         config.advertise = Some(self.ip);
         config.drain = self.drain;
@@ -381,6 +382,7 @@ pub(super) async fn start(
     let (stop, stopped) = watch::channel(false);
     let (control, commands) = mpsc::channel(32);
     let mut supervisor = Box::new(Supervisor {
+        routing: builder.routing.clone(),
         routers,
         platform: *platform,
         identity,
