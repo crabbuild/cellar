@@ -96,7 +96,8 @@ class Trial:
         self.children = []
         self.observers = []
         self.evidence = evidence
-        self.plan = schedule(config["seed"], self.callers, config["calls"], self.network)
+        self.burst = config.get("burst", 1)
+        self.plan = schedule(config["seed"], self.callers, config["calls"], self.network, self.burst)
         evidence.update(starts=[], barriers={}, windows={}, stopped=[], schedule=self.plan)
 
     async def start(self, slot):
@@ -147,6 +148,16 @@ class Trial:
         start = micros()
 
         async def run_caller(caller, ids):
+            if name == "burst":
+                for start in range(0, len(ids), self.burst):
+                    group = ids[start:start+self.burst]
+                    rows = [dict(issued=item, sent_us=micros() - self.begin) for item in group]
+                    window["calls"][caller].extend(rows)
+                    replies = await self.agents[caller].command("burst", ids=group)
+                    require(len(replies) == len(group), "missing burst response")
+                    for row, reply in zip(rows, replies):
+                        row.update(reply, completed_us=micros() - self.begin)
+                return
             for request in ids:
                 row = dict(issued=request, sent_us=micros() - self.begin)
                 window["calls"][caller].append(row)
@@ -272,6 +283,8 @@ class Trial:
         await self.window("restored")
         await self.alternatives(False)
         await self.window("hot")
+        if self.burst > 1:
+            await self.window("burst")
         await self.window("stall")
         await self.interrupt(victim)
         await self.window("crashed")
@@ -323,6 +336,7 @@ def main():
     parser.add_argument("--nodes", type=int, default=3)
     parser.add_argument("--callers", type=int, default=1)
     parser.add_argument("--calls", type=int, default=12, help="requests per caller per load window")
+    parser.add_argument("--burst", type=int, default=1, help="repeat hot window with this many concurrent RPCs per caller")
     parser.add_argument("--seed", type=int, default=607)
     parser.add_argument("--network-faults", action="store_true", help="delay and drop inbound gossip at one provider")
     parser.add_argument("--rustfs", action="store_true", help="start a disposable versioned local store")
@@ -330,6 +344,8 @@ def main():
     args = parser.parse_args()
     if not (3 <= args.nodes <= 32 and 1 <= args.callers <= args.nodes - 2 and 1 <= args.calls <= 1000):
         parser.error("use 3–32 nodes, at least one caller and two providers, and 1–1000 calls")
+    if not (1 <= args.burst <= 16 and args.burst * args.callers <= 32 and args.calls % args.burst == 0):
+        parser.error("burst must divide calls, allow 1–16 requests per caller and at most 32 total")
     args.agent, args.output = args.agent.resolve(), args.output.resolve()
     if args.output.is_relative_to(ROOT):
         parser.error("write evidence outside the checkout")
@@ -338,7 +354,7 @@ def main():
         for chunk in iter(lambda: binary.read(1024 * 1024), b""):
             digest.update(chunk)
     report = dict(format=1, environment="local-loopback", machines=1, multi_machine_gate="open",
-                  config=dict(nodes=args.nodes, callers=args.callers, calls=args.calls, seed=args.seed,
+                  config=dict(nodes=args.nodes, callers=args.callers, calls=args.calls, seed=args.seed, burst=args.burst,
                               network=args.network_faults, store="rustfs" if args.rustfs else "sqlite",
                               order=list(reversed(MODES) if args.targeted_first else MODES)),
                   revision=subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(),

@@ -22,7 +22,7 @@ def require(condition, message):
         raise ValueError(message)
 
 
-def schedule(seed, callers, calls, network=False):
+def schedule(seed, callers, calls, network=False, burst=1):
     """Make the request inventory before attempting any joins."""
     rng = random.Random(seed)
     plan = {}
@@ -35,6 +35,13 @@ def schedule(seed, callers, calls, network=False):
         rng.shuffle(order)
         plan[name] = {f"node-{i}": [f"{name}-{i}-{j}" for j in range(size)]
                       for i in order}
+    if burst > 1:
+        # Repeat the same hot load with concurrent calls. Do not perturb
+        # the seeded order in any of the serial control windows.
+        tail = {key: plan.pop(key) for key in ("stall", "crashed", "replacement")}
+        plan["burst"] = {node: [item.replace("hot-", "burst-") for item in ids]
+                         for node, ids in plan["hot"].items()}
+        plan.update(tail)
     return plan
 
 
@@ -68,7 +75,7 @@ def latency(samples):
             for key, q in (("p50", .5), ("p95", .95), ("p99", .99), ("p99.9", .999))}
 
 
-def check_window(name, plan, window, providers, live):
+def check_window(name, plan, window, providers, live, width=1):
     """Check the exact issue schedule against both ends of the RPC."""
     calls, receipts = window["calls"], window["receipts"]
     require(set(calls) == set(plan), f"{name} missing caller")
@@ -117,7 +124,10 @@ def check_window(name, plan, window, providers, live):
                     and (blocked == reads if blocked_caller(node) else blocked == 0),
                     f"{name} missing directory evidence for {node}")
             if not blocked_caller(node):
-                require(reads - missing >= 2 * len(plan[node]), "missing authoritative checks")
+                # Every serial assignment or concurrent wave needs its own
+                # selection and independent post-challenge confirmation.
+                groups = math.ceil(len(plan[node]) / width)
+                require(reads - missing >= 2 * groups, "missing authoritative checks")
                 caller_reads += reads
                 misses += missing
     require(counters["get"] > 0 and (counters["blocked"] >= len(refused)
@@ -171,7 +181,10 @@ def verify_trial(config, mode, trial):
         old, resumed, new = [barriers[label]["snapshot"] for label in ("initial", "resumed", "replaced")]
         require(all(old[n]["session"] != resumed[n]["session"] for n in names)
                 and resumed[victim]["session"] != new[victim]["session"], "stale discovery session")
-    plan = schedule(config["seed"], callers, config["calls"], network)
+    burst = config.get("burst", 1)
+    require(type(burst) is int and 1 <= burst <= 16 and burst * callers <= 32
+            and config["calls"] % burst == 0, "invalid burst configuration")
+    plan = schedule(config["seed"], callers, config["calls"], network, burst)
     require(list(trial["windows"]) == list(plan), "incomplete fault schedule")
     require(trial["schedule"] == plan, "plan drift")
     summary = {}
@@ -195,7 +208,7 @@ def verify_trial(config, mode, trial):
         if name == "first":
             live = {victim}
             eligible = {victim: original[victim]}
-        if name in ("hot", "stall"):
+        if name in ("hot", "burst", "stall"):
             eligible = {victim: original[victim]}
         if name in ("drained", "crashed"):
             del eligible[victim]
@@ -206,13 +219,14 @@ def verify_trial(config, mode, trial):
         # A successful RPC alone cannot distinguish active membership from fallback.
         label = {"steady": "initial", "drained": "healed" if network else "initial",
                  "delay": "initial", "drop": "initial", "heal": "initial", "gossip_off": "disabled",
-                 "isolated": "resumed", "directory_off": "resumed", "restored": "resumed", "hot": "resumed", "stall": "resumed",
+                 "isolated": "resumed", "directory_off": "resumed", "restored": "resumed", "hot": "resumed", "burst": "resumed", "stall": "resumed",
                  "replacement": "replaced"}.get(name)
         if label:
             expected = {node: row["session"] for node, row in barriers[label]["snapshot"].items()}
             require(window["before_sessions"] == window["after_sessions"] == expected,
                     f"{name} discovery session changed during measurement")
-        summary[name] = check_window(name, plan[name], window, eligible, live)
+        width = burst if name == "burst" else 1
+        summary[name] = check_window(name, plan[name], window, eligible, live, width)
 
     if config["store"] == "rustfs":
         for name, row in summary.items():

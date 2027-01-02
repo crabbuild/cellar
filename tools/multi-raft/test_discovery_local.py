@@ -92,6 +92,23 @@ class DiscoveryEvidenceTests(unittest.TestCase):
             self.assertIsNone(windows["directory_off"]["reads_per_success"])
             self.assertEqual(windows["crashed"]["first_success_us"], 6)
 
+    def test_bursts_require_fresh_reads_per_wave_and_individual_receipts(self):
+        plan = evidence.schedule(607, 1, 2, burst=2)
+        requests = plan.pop("burst")
+        self.assertEqual(plan, self.active["schedule"])
+        row = copy.deepcopy(self.windows["hot"])
+        for call, issued in zip(row["calls"]["node-0"], requests["node-0"]):
+            call.update(issued=issued, id=issued)
+        row["receipts"]["node-1"] = list(reversed(requests["node-0"]))
+        row["after"]["node-0"]["directory_reads"] = 2
+        args = ("burst", requests, row, {"node-1": "g1"}, {"node-1", "node-2"})
+        self.assertEqual(evidence.check_window(*args, width=2)["verified"], 2)
+        with self.assertRaisesRegex(ValueError, "authoritative"):
+            evidence.check_window(*args)
+        row["receipts"]["node-1"].pop()
+        with self.assertRaisesRegex(ValueError, "receipt"):
+            evidence.check_window(*args, width=2)
+
     def test_local_artifact_cannot_claim_distributed_support(self):
         self.report["multi_machine_gate"] = "closed"
         self.reject("cannot qualify")

@@ -65,6 +65,7 @@ enum Command {
     Ready { enabled: bool },
     Outage { enabled: bool },
     Call { id: String },
+    Burst { ids: Vec<String> },
     Receipts,
     Stop,
 }
@@ -86,6 +87,27 @@ struct Agent {
 }
 
 impl Agent {
+    async fn call(&self, id: String) -> Result<Value> {
+        let client = self.client.as_ref().context("provider cannot call")?;
+        let start = asyncrt::mono_us();
+        let response = client
+            .reserve(ReserveRequest {
+                request_id: id,
+                product_id: "local".into(),
+                quantity: 1,
+            })
+            .await;
+        let elapsed = asyncrt::mono_us().saturating_sub(start);
+        Ok(match response {
+            Ok(value) => {
+                json!({"id":value.request_id, "generation":value.instance, "us":elapsed})
+            }
+            Err(error) => {
+                json!({"error":error.code(), "outcome":error.outcome(), "us":elapsed})
+            }
+        })
+    }
+
     async fn command(&mut self, cmd: Command) -> Result<Value> {
         match cmd {
             Command::Status => {
@@ -104,25 +126,13 @@ impl Agent {
             }
             Command::Ready { enabled } => self.node.set_service_ready("inventory", enabled).await?,
             Command::Outage { enabled } => self.meter.outage(enabled),
-            Command::Call { id } => {
-                let client = self.client.as_ref().context("provider cannot call")?;
-                let start = asyncrt::mono_us();
-                let response = client
-                    .reserve(ReserveRequest {
-                        request_id: id,
-                        product_id: "local".into(),
-                        quantity: 1,
-                    })
-                    .await;
-                let elapsed = asyncrt::mono_us().saturating_sub(start);
-                return Ok(match response {
-                    Ok(value) => {
-                        json!({"id":value.request_id, "generation":value.instance, "us":elapsed})
-                    }
-                    Err(error) => {
-                        json!({"error":error.code(), "outcome":error.outcome(), "us":elapsed})
-                    }
-                });
+            Command::Call { id } => return self.call(id).await,
+            Command::Burst { ids } => {
+                ensure!((2..=32).contains(&ids.len()), "invalid burst width");
+                let results =
+                    futures_util::future::try_join_all(ids.into_iter().map(|id| self.call(id)))
+                        .await?;
+                return Ok(Value::Array(results));
             }
             Command::Receipts => {
                 return Ok(json!({"requests":std::mem::take(&mut *self.inventory.requests.lock())}))
