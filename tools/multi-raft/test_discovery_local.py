@@ -230,6 +230,16 @@ class DiscoveryEvidenceTests(unittest.TestCase):
 
 
 class ManagedTests(unittest.TestCase):
+    def test_renamed_case_cannot_be_hidden_by_successful_exit(self):
+        record = {}
+        result = SimpleNamespace(returncode=0, stdout="  PASS [1s] cellule one", stderr="")
+        with patch.object(managed.subprocess, "run", return_value=result) as runner:
+            with self.assertRaisesRegex(ValueError, "unverified.*two"):
+                managed.execute(("--lib",), ("one", "two"), {}, record)
+        self.assertIn("--no-fail-fast", runner.call_args.args[0])
+        self.assertEqual(record["passed"], ["one"])
+        self.assertEqual(record["unverified"], ["two"])
+
     def test_exact_paired_matrix(self):
         samples = []
         for mode, path, count in itertools.product(("active", "targeted_only"),

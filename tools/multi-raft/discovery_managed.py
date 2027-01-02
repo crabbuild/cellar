@@ -63,15 +63,20 @@ def execute(target, cases, env, record, *, ignored=True):
     require(cases, "empty managed profile")
     command = ["cargo", "nextest", "run", "--locked", "--build-jobs", "2", "-p", "cellule",
                *target, "--run-ignored", "only" if ignored else "default", "--no-tests", "fail", "--no-capture",
-               "--color", "never", "-E", " | ".join(f"test(={name})" for name in cases)]
+               "--no-fail-fast", "--color", "never", "-E", " | ".join(f"test(={name})" for name in cases)]
     record["scheduled"] = list(cases)
+    # The mixed-owner repair future exceeds libtest's default stack in debug builds.
+    env = dict(os.environ if env is None else env)
+    record["rust_min_stack"] = env.setdefault("RUST_MIN_STACK", str(8 * 1024 * 1024))
     result = subprocess.run(command, cwd=ROOT, env=env, text=True, capture_output=True)
     output = result.stdout + "\n" + result.stderr
+    record["exit_code"] = result.returncode
     record["passed"] = [case for case in cases if any(
         line.lstrip().startswith("PASS ") and line.rstrip().endswith(" " + case)
         for line in output.splitlines())]
-    if result.returncode or record["passed"] != list(cases):
-        raise ValueError(f"managed qualification failed or skipped cases {set(cases) - set(record['passed'])}")
+    record["unverified"] = [name for name in cases if name not in record["passed"]]
+    if result.returncode or record["unverified"]:
+        raise ValueError(f"managed qualification exited {result.returncode}, unverified {record['unverified']}")
     return output
 
 
@@ -102,9 +107,9 @@ def run(root, report, hybrid):
     output = execute(CATALOG, scale.NAMED_RPC, None, report.setdefault("catalog", {}))
     report["measurements"] = measurements(output)
     execute(("--lib",), FAULTS, None, report.setdefault("faults", {}), ignored=False)
-    execute(("--lib",), REPAIR, None, report.setdefault("repair", {}))
     with isolated(root) as env:
         execute(CATALOG, STORE_CASES, env, report.setdefault("versioned_store", {}))
+    execute(("--lib",), REPAIR, None, report.setdefault("repair", {}))
 
 
 def main():
