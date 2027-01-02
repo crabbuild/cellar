@@ -11,7 +11,7 @@ import subprocess
 import tempfile
 import time
 
-from . import applications, compare
+from . import applications, compare, repository
 from .compare import BASE_KERNEL
 from .fetch import SMP_SHA256
 from .soak import ELF_MACHINES, digest, require_native
@@ -398,7 +398,7 @@ def paired_performance(binary, baseline, kernel, output, rounds=60):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("suite", choices=("applications", "checkpoints", "staging", "mixed", "performance", "ninep", "paired"))
+    parser.add_argument("suite", choices=("applications", "repository", "checkpoints", "staging", "mixed", "performance", "ninep", "paired"))
     parser.add_argument("binary", type=Path)
     parser.add_argument("output", type=Path, help="new directory for JSON reports only")
     parser.add_argument("--baseline", type=Path, help="native comparison binary for paired runs")
@@ -444,6 +444,8 @@ def main():
     }, indent=2))
     if args.suite == "applications":
         applications.run(binary, kernel, args.output)
+    elif args.suite == "repository":
+        repository.run(binary, kernel, args.output)
     elif args.suite == "paired":
         baseline = args.baseline.resolve()
         require_native(baseline, args.expect_arch)

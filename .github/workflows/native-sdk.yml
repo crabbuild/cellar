@@ -39,6 +39,7 @@ on:
           - linux-release-soak
           - linux-comparison
           - linux-jit-paired
+          - linux-repository
           - linux-paired-matrix
           - linux-hvf
           - nightly
@@ -222,6 +223,38 @@ jobs:
         with:
           name: unkernel-hvf
           path: ${{ runner.temp }}/hvf.json
+          if-no-files-found: error
+  linux_repository:
+    if: inputs.mode == 'linux-repository'
+    name: Cellule Rust CI in ARM64 guests on ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: aarch64, runner: ubuntu-22.04-arm }
+          - { arch: x86_64, runner: ubuntu-22.04 }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Check the qualification harness and build the native host
+        run: |
+          test "$(uname -sm)" = "Linux ${{ matrix.arch }}"
+          python3 -m unittest tools.qualification.unkernel.test_repository
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          python3 tools/qualification/unkernel/fetch.py
+          cargo build --release --locked -j2 -p cellule-container --features unkernel-wasmtime --example native-unkernel
+      - name: Check committed source and run nextest in separate disposable guests
+        run: |
+          python3 -m tools.qualification.unkernel.native repository target/release/examples/native-unkernel \
+            "$RUNNER_TEMP/repository" --expect-arch "${{ matrix.arch }}"
+      - uses: actions/upload-artifact@v6
+        if: ${{ !cancelled() }}
+        with:
+          name: linux-repository-${{ matrix.arch }}-${{ github.sha }}
+          path: ${{ runner.temp }}/repository/*.json
           if-no-files-found: error
   paired_linux_jit:
     if: inputs.mode == 'linux-jit-paired'

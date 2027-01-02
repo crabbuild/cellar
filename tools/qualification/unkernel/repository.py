@@ -1,0 +1,214 @@
+# Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
+"""Compile committed Cellule source and run Rust integration tests in disposable Linux guests."""
+
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import tarfile
+import tempfile
+import time
+from urllib.request import urlopen
+
+from .applications import BUILDER
+from .pack_oci import pack
+
+
+ROOT = Path(__file__).resolve().parents[3]
+CRATE = "crates/cellule-logic"
+RUST = "1.98.1"
+IMAGE = "rust@sha256:ff521445a372125ed4f76e1453a1f8098f2d05332d1601d30db1c1f62757e730"
+NEXTEST = "0.9.155"
+NEXTEST_SHA256 = "5465383920850ab756b0f60e7fabac597413be404d0dc06eb1019553d8f579e5"
+TARGET = "startup_confirmation"
+REQUIRED = {
+    "preserve_retires_inflight_and_queued_confirmation_without_claiming_completion",
+    "cancelled_caller_does_not_cancel_queued_startup_confirmation",
+    "fence_retires_confirmation_and_ignores_late_owner_read",
+    "late_inventory_cannot_restart_confirmation_after_teardown",
+}
+
+
+def sha256(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def git(*args):
+    return subprocess.check_output(["git", *args], cwd=ROOT)
+
+
+def package_lock(lock):
+    # The standalone package has no dependencies. Cargo --locked rejects
+    # unrelated workspace entries or a missing dependency in this projection.
+    header, *packages = lock.split(b"[[package]]")
+    matches = [p for p in packages if p.startswith(b'\nname = "cellule-logic"\n')]
+    if len(matches) != 1 or not re.fullmatch(
+            rb'\nname = "cellule-logic"\nversion = "[^"\n]+"\s*', matches[0]):
+        raise ValueError("expected a single dependency-free cellule-logic lock entry")
+    return header + b"[[package]]" + matches[0].rstrip() + b"\n"
+
+
+def snapshot():
+    # Never export the working directory, Git credentials, ignored files or
+    # host build products. Resolve HEAD once so every input has one revision.
+    commit = git("rev-parse", "HEAD").decode().strip()
+    tree = git("rev-parse", f"{commit}:{CRATE}").decode().strip()
+    pin = git("show", f"{commit}:rust-toolchain.toml").decode()
+    if f'channel = "{RUST}"' not in pin.splitlines():
+        raise ValueError("update the pinned guest Rust image with the repository toolchain")
+    source = git("archive", "--format=tar", commit, CRATE)
+    lock = package_lock(git("show", f"{commit}:Cargo.lock"))
+    info = dict(commit=commit, crate=CRATE, tree=tree, source_sha256=sha256(source),
+                lock_sha256=sha256(lock), rust=RUST, nextest=NEXTEST,
+                nextest_sha256=NEXTEST_SHA256, image=IMAGE, builder=BUILDER,
+                guest_arch="aarch64")
+    return info, source, lock
+
+
+def nextest():
+    name = f"cargo-nextest-{NEXTEST}"
+    url = f"https://github.com/nextest-rs/nextest/releases/download/{name}/{name}-aarch64-unknown-linux-gnu.tar.gz"
+    with urlopen(url, timeout=120) as response:
+        data = response.read(32 << 20)
+    if sha256(data) != NEXTEST_SHA256:
+        raise ValueError("unexpected nextest archive digest")
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as archive:
+        return archive.extractfile("cargo-nextest").read()
+
+
+def prepare(disk, source, lock):
+    """Add the source archive and test runner to a stopped ARM64 image."""
+    inputs = [("source.tar", source), ("Cargo.lock", lock), ("cargo-nextest", nextest())]
+    subprocess.run(["docker", "pull", BUILDER], check=True, timeout=300)
+    subprocess.run(["docker", "pull", "--platform=linux/arm64", IMAGE], check=True, timeout=300)
+    # No RUN instruction, emulation on the Docker host or host mount.
+    container = subprocess.check_output([
+        "docker", "create", "--network=none", "--platform=linux/arm64", "--pull=never", IMAGE,
+    ], text=True).strip()
+    try:
+        with tempfile.TemporaryFile(dir=disk.parent) as bundle:
+            with tarfile.open(fileobj=bundle, mode="w") as tar:
+                for name, data in inputs:
+                    item = tarfile.TarInfo(name)
+                    item.mode = 0o755 if name == "cargo-nextest" else 0o644
+                    item.size = len(data)
+                    tar.addfile(item, io.BytesIO(data))
+            bundle.seek(0)
+            subprocess.run(["docker", "cp", "-", container + ":/opt/"], stdin=bundle, check=True)
+        image = subprocess.check_output(["docker", "commit", container], text=True).strip()
+        try:
+            return pack(image, BUILDER, disk, 1024)
+        finally:
+            subprocess.run(["docker", "image", "rm", image], check=True, stdout=subprocess.DEVNULL)
+    finally:
+        subprocess.run(["docker", "rm", "-v", container], check=True, stdout=subprocess.DEVNULL)
+
+
+# These profile settings match the SDK workflow. Use the installed toolchain
+# directly so neither Cargo nor rustup attempts to update the guest.
+SETUP = r"""
+set -eu
+export HOME=/tmp CARGO_HOME=/tmp/.cargo CARGO_NET_OFFLINE=true
+export CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
+export PATH=/opt:/usr/local/rustup/toolchains/$1-aarch64-unknown-linux-gnu/bin:$PATH
+uname -sm
+rustc -V
+cargo -V
+printf '%s  /opt/source.tar\n%s  /opt/Cargo.lock\n' "$2" "$3" | sha256sum -c -
+mkdir /tmp/repository
+cd /tmp/repository
+tar xf /opt/source.tar
+cd crates/cellule-logic
+test ! -e target
+cp /opt/Cargo.lock .
+"""
+CHECK = """
+cargo check --locked --offline -j1 --lib
+set -- target/debug/deps/libcellule_logic-*.rmeta
+"""
+TEST = """
+cargo nextest --version
+cargo nextest run --locked --offline --build-jobs 1 --test-threads 1 \\
+    --color never --status-level pass --no-tests fail --test startup_confirmation
+set -- target/debug/deps/startup_confirmation-*
+"""
+# Do not report success on an empty build, a dep-info file, or stale output.
+PROOF = """
+for file do
+    case "$file" in *.d) continue ;; esac
+    test -s "$file"
+    sha256sum "$file"
+done
+"""
+
+
+def validate(report, case):
+    elapsed = report["invocation_us"]
+    if type(elapsed) is not int or elapsed <= 0 or len(report["records"]) != 1:
+        raise ValueError("expected one timed invocation")
+    record, = report["records"]
+    if type(record["id"]) is not int or record["id"] != 1:
+        raise ValueError("expected a fresh cell")
+    if type(record["exit_code"]) is not int or record["exit_code"] != 0:
+        raise ValueError(f"{case} exited {record['exit_code']}: {record['stderr'][-2000:]}")
+    stdout, stderr = record["stdout"], record["stderr"]
+    lines = stdout.splitlines()
+    if (len(lines) < 6 or lines[0] != "Linux aarch64"
+            or not lines[1].startswith(f"rustc {RUST} (")
+            or not lines[2].startswith(f"cargo {RUST} (")
+            or lines[3:5] != ["/opt/source.tar: OK", "/opt/Cargo.lock: OK"]):
+        raise ValueError(f"unexpected guest, toolchain or source: {stdout[:500]}")
+    if case == "check":
+        filename = r"libcellule_logic-[0-9a-f]+\.rmeta"
+        tests = []
+    elif case == "test":
+        filename = TARGET + "-[0-9a-f]+"
+        tests = re.findall(r"(?m)^ *PASS .* cellule-logic::" + TARGET + r" (\w+)$", stderr)
+        summary = re.search(r"Summary .* (\d+) tests run: (\d+) passed, 0 skipped", stderr)
+        if (not lines[5].startswith(f"cargo-nextest {NEXTEST} (") or not REQUIRED.issubset(tests)
+                or len(set(tests)) != len(tests) or not summary
+                or [int(x) for x in summary.groups()] != [len(tests)] * 2):
+            raise ValueError(f"incomplete nextest execution: {stderr[-1500:]}")
+    else:
+        raise ValueError("unknown Rust CI case")
+    proof = re.fullmatch(r"([0-9a-f]{64})  target/debug/deps/(" + filename + ")", lines[-1])
+    if not proof:
+        raise ValueError("missing compiled artifact digest")
+    return dict(case=case, invocation_us=elapsed, artifact=proof[2],
+                artifact_sha256=proof[1], passed=tests)
+
+
+def exercise(binary, kernel, disk, info, output):
+    results = []
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp).resolve()
+        cache = root / "cache"
+        cache.mkdir(mode=0o700)
+        for case, script in (("check", CHECK), ("test", TEST)):
+            command = [binary, "oci", "build", root / case, kernel, disk, info["rootfs_sha256"],
+                       "/bin/sh", "-ec", SETUP + script + PROOF, "ci",
+                       RUST, info["source_sha256"], info["lock_sha256"]]
+            print(f"Starting cellule-logic {case} in a fresh Linux guest", flush=True)
+            started = time.monotonic_ns()
+            raw = subprocess.check_output(command, cwd=root, timeout=1950,
+                                          env=dict(PATH=str(root), CELLULE_UNKERNEL_CACHE=str(cache)))
+            elapsed = (time.monotonic_ns() - started) // 1000
+            report = json.loads(raw)
+            (output / f"{case}.json").write_text(json.dumps(report, indent=2))
+            result = validate(report, case)
+            result["process_us"] = elapsed
+            results.append(result)
+            print(f"{case} passed in {elapsed} us", flush=True)
+    (output / "summary.json").write_text(json.dumps(dict(**info, results=results), indent=2))
+
+
+def run(binary, kernel, output):
+    info, source, lock = snapshot()
+    with tempfile.TemporaryDirectory() as tmp:
+        disk = Path(tmp).resolve() / "root.ext4"
+        info["rootfs_sha256"] = prepare(disk, source, lock)
+        (output / "inputs.json").write_text(json.dumps(info, indent=2))
+        exercise(binary, kernel, disk, info, output)

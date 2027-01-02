@@ -194,11 +194,9 @@ See the [Apple HVF](hvf.md) and [experimental ARM64 KVM loop](kvm.rs) examples.
 
 ## Run a packaged OCI image
 
-Use `cellule image build --from LOCAL_IMAGE --name NAME` with a trusted local
-Linux ARM64 image. Packaging uses Docker to flatten the target without
-starting it. A separate local builder with `mke2fs` creates the read-only
-ext4 root. The default builder is `debian:bookworm-slim`. On x86 hosts use
-`--builder` to select a separate native builder tag.
+Use `cellule image build --from LOCAL_IMAGE --name NAME` with a trusted Linux ARM64 image.
+Docker flattens it without starting it. A native builder with `mke2fs` creates a read-only ext4 root.
+Use `--builder` to override `debian:bookworm-slim` on x86 hosts.
 
 ```sh
 tools=tools/qualification/unkernel
@@ -210,10 +208,12 @@ digest=$(./target/debug/cellule image inspect "$work/debian" --json | python3 -c
   /bin/sh -ec 'cat /etc/os-release; uname -m'
 ```
 
-Pin the resulting SHA-256 with your deployment. The Rust host verifies it with
-`Image::with_rootfs`. The [launcher](../../crates/cellule/cli/native_deploy/pack_oci.py) preserves
+Pin the root SHA-256 for verification by `Image::with_rootfs`. The [launcher](../../crates/cellule/cli/native_deploy/pack_oci.py) preserves
 the working directory, environment and entrypoint. Arguments replace CMD.
 Protect private image settings.
+
+For trusted builds, `oci build` requires a private absolute `CELLULE_UNKERNEL_CACHE` and uses 1 GiB of RAM, guest JIT and a 30-minute lifetime.
+The manual SDK mode [linux-repository](../../tools/qualification/unkernel/repository.py) checks committed `cellule-logic` source and runs its `startup_confirmation` integration tests offline in separate ARM64 guests on ARM64 and x86-64 Linux hosts.
 
 ### Choose the command user
 
