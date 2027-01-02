@@ -23,7 +23,7 @@ fn peer(n: u128) -> Peer {
     }
 }
 
-fn roster(size: u128) -> Roster {
+pub(super) fn roster(size: u128) -> Roster {
     (1..=size).map(peer).map(|p| (p.node, p)).collect()
 }
 
@@ -910,7 +910,10 @@ async fn live_roster(full: bool) -> anyhow::Result<()> {
     assert_eq!(page.backoff_reason, None);
     assert_eq!((page.feed_requests, page.feed_replies), (2, 1));
     probe.feed_request(observation::Feed::Missing);
-    probe.failed(observation::Direction::OutboundMissing, false);
+    probe.failed(
+        observation::Direction::Outbound(Some(observation::Feed::Missing)),
+        false,
+    );
     probe.missing_deferred(false);
     let page = probe.page(None, 1)?.unwrap();
     assert_eq!(page.missing_growth_deferred, Some(0));
@@ -1521,9 +1524,9 @@ fn transport_counters_distinguish_local_deadlines_from_remote_failures() {
     let m = Monitor::default();
     m.failed(Direction::Inbound, false);
     m.failed(Direction::Inbound, true);
-    m.failed(Direction::Outbound, false);
-    m.failed(Direction::Outbound, true);
-    m.failed(Direction::Outbound, true);
+    m.failed(Direction::Outbound(None), false);
+    m.failed(Direction::Outbound(None), true);
+    m.failed(Direction::Outbound(None), true);
     let f = m.failures();
     assert_eq!(
         (

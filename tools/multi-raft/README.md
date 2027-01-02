@@ -209,7 +209,7 @@ Separately observe without scheduling hints, close all listeners before voter lo
 and verify both repairs through targeted resolution. Require every survivor to
 observe removal, resume with a signed successor in staggered order and converge.
 
-Both large fallback trials must defer missing-peer announcements during growth and retry backoff. Report each count separately from failed outbound connections.
+Both large fallback trials verify writes, exact replay and linearizable reads on the replacement while suspended, halfway through rejoin and after convergence. [Validate each trial](rejoin_evidence.py) independently. Reconcile failed dials by purpose and require deferrals during growth and retry backoff.
 
 ## Partitioned loopback and external storage
 

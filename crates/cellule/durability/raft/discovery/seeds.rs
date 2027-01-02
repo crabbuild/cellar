@@ -14,7 +14,11 @@ use std::collections::BTreeMap;
 /// addresses, sockets or a previous catalog. Even if only one peer renewed,
 /// only observers that sampled it will prefer it on simultaneous resume.
 #[derive(Default)]
-pub(super) struct ResumeSeeds(Vec<Peer>);
+pub(super) struct ResumeSeeds {
+    sampled: Vec<Peer>,
+    cold_failures: u8,
+    reduced_last_turn: bool,
+}
 
 impl ResumeSeeds {
     pub(super) fn capture(
@@ -33,15 +37,60 @@ impl ResumeSeeds {
                 .ok_or_else(|| anyhow::anyhow!("missing discovery binding"))?;
             Peer::from_host(host, generation)
         });
-        Ok(Self(peers.collect::<anyhow::Result<_>>()?))
+        Ok(Self {
+            sampled: peers.collect::<anyhow::Result<_>>()?,
+            ..Self::default()
+        })
     }
 
-    /// One cold round only. An offline rotation can also advance the
-    /// generation. Keep the ordinary cursor intact for the next attempt.
-    pub(super) fn targets(self, roster: &Roster) -> Vec<Peer> {
-        self.0
-            .into_iter()
-            .filter_map(|old| {
+    pub(super) fn failed(&mut self) {
+        self.cold_failures = self.cold_failures.saturating_add(1);
+    }
+
+    /// After three failed cold dials, omit the two extra contacts every
+    /// other turn. The normal cursor still advances by exactly one rank.
+    pub(super) fn cold_limit(&mut self) -> usize {
+        self.reduced_last_turn = self.cold_failures >= 3 && !self.reduced_last_turn;
+        if self.reduced_last_turn {
+            1
+        } else {
+            3
+        }
+    }
+
+    /// A missed sample still has value while the listener is cold. Spend
+    /// it on the first eligible round, even if every chosen dial fails.
+    /// Never resample on a catalog update or move the retry deadline.
+    pub(super) fn poll(
+        pending: &mut Option<Self>,
+        roster: &Roster,
+        now: u64,
+        started: u64,
+        connected: usize,
+    ) -> Vec<Peer> {
+        let Some(sample) = pending else {
+            return Vec::new();
+        };
+        if roster.len() <= 64
+            || connected != 0
+            || now.checked_sub(started).is_none_or(|age| age >= 30_000)
+        {
+            *pending = None;
+            return Vec::new();
+        }
+        let targets = sample.targets(roster);
+        if !targets.is_empty() {
+            *pending = None;
+        }
+        targets
+    }
+
+    /// An offline rotation can also advance the generation. Keep the
+    /// ordinary cursor intact for the next attempt.
+    pub(super) fn targets(&self, roster: &Roster) -> Vec<Peer> {
+        self.sampled
+            .iter()
+            .filter_map(|&old| {
                 let current = *roster.get(&old.node)?;
                 let generation = current.generation;
                 (generation > old.generation && current == Peer { generation, ..old })
@@ -53,8 +102,75 @@ impl ResumeSeeds {
 
     #[cfg(test)]
     pub(super) fn sampled(&self) -> &[Peer] {
-        &self.0
+        &self.sampled
     }
+}
+
+#[test]
+fn late_resume_prefers_one_verified_wave_without_skipping_cold_ranks() {
+    use super::tests::roster;
+    let mut peers = roster(143);
+    let local = *peers.values().next().unwrap();
+    let old = *peers.values().nth(1).unwrap();
+    let renewed = Peer {
+        generation: old.generation.checked_add(1).unwrap(),
+        ..old
+    };
+    let pending = || {
+        Some(ResumeSeeds {
+            sampled: vec![old],
+            ..Default::default()
+        })
+    };
+    let mut sample = pending();
+    assert!(ResumeSeeds::poll(&mut sample, &peers, 600, 100, 0).is_empty());
+    let state = sample.as_mut().unwrap();
+    assert_eq!(state.cold_limit(), 3);
+    state.failed();
+    state.failed();
+    assert_eq!(state.cold_limit(), 3);
+    state.failed();
+    assert_eq!(state.cold_limit(), 1);
+    assert_eq!(state.cold_limit(), 3);
+    peers.insert(
+        old.node,
+        Peer {
+            epoch: old.epoch + 1,
+            ..renewed
+        },
+    );
+    assert!(ResumeSeeds::poll(&mut sample, &peers, 9000, 100, 0).is_empty());
+    peers.insert(old.node, renewed);
+    assert_eq!(
+        ResumeSeeds::poll(&mut sample, &peers, 30_099, 100, 0),
+        [renewed]
+    );
+    assert!(sample.is_none());
+    for (time, connected) in [(30_100, 0), (99, 0), (800, 1)] {
+        let mut sample = pending();
+        assert!(ResumeSeeds::poll(&mut sample, &peers, time, 100, connected).is_empty());
+        assert!(sample.is_none());
+    }
+    for size in [65, 143, 1000] {
+        let peers = roster(size);
+        let seeds = Seeds::new(&peers, local, std::iter::empty());
+        let mut state = pending().unwrap();
+        let mut seen = std::collections::BTreeSet::new();
+        let mut cursor = 17;
+        for _ in 1..size {
+            let targets = seeds.targets(&peers, &mut cursor);
+            seen.insert(targets[0].node);
+            for _ in 0..state.cold_limit() {
+                state.failed();
+            }
+        }
+        assert_eq!(seen.len(), peers.len() - 1);
+    }
+    let mut small = roster(64);
+    small.insert(old.node, renewed);
+    let mut sample = pending();
+    assert!(ResumeSeeds::poll(&mut sample, &small, 800, 100, 0).is_empty());
+    assert!(sample.is_none());
 }
 
 /// One budget per connected owner. During a staged restart, walking the

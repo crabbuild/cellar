@@ -161,15 +161,45 @@ impl std::error::Error for Renewal {}
 
 pub(super) enum Direction {
     Inbound,
-    Outbound,
-    OutboundMissing,
+    Outbound(Option<Feed>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Feed {
     Ordinary,
+    Cold,
+    Resumed,
     Supplemental,
     Missing,
+}
+
+// Count completed outbound transports by the purpose chosen at dispatch.
+// Keep this detailed breakdown in the scale harness, off the public API.
+#[cfg(test)]
+#[derive(Clone, Copy, Default)]
+pub(super) struct DialOutcomes {
+    pub completed: u64,
+    pub failed: u64,
+    pub timed_out: u64,
+}
+
+#[cfg(test)]
+pub(super) const DIAL_CLASSES: [(&str, Option<Feed>); 6] = [
+    ("cold", Some(Feed::Cold)),
+    ("resumed", Some(Feed::Resumed)),
+    ("ordinary", Some(Feed::Ordinary)),
+    ("supplemental", Some(Feed::Supplemental)),
+    ("missing", Some(Feed::Missing)),
+    ("protocol", None),
+];
+
+#[cfg(test)]
+pub(super) struct LoopbackTraffic {
+    pub missing: (u64, u64, u64, u64),
+    pub failures: RaftDiscoveryConnectionFailures,
+    pub dials: [DialOutcomes; DIAL_CLASSES.len()],
+    pub reduced: u64,
+    pub late: u64,
 }
 
 // The host and the recovery controller may have different monotonic origins.
@@ -213,6 +243,12 @@ struct State {
     missing_growth_deferred: u64,
     feed_replies: u64,
     #[cfg(test)]
+    dials: [DialOutcomes; DIAL_CLASSES.len()],
+    #[cfg(test)]
+    cold_reduced: u64,
+    #[cfg(test)]
+    late_preferred: u64,
+    #[cfg(test)]
     probe_replies: u64,
     #[cfg(test)]
     drop_ack: bool,
@@ -229,6 +265,17 @@ struct State {
 pub(crate) struct Monitor(Arc<Mutex<State>>);
 
 impl State {
+    #[cfg(test)]
+    fn completed(&mut self, purpose: Option<Feed>) -> &mut DialOutcomes {
+        let i = DIAL_CLASSES
+            .iter()
+            .position(|(_, p)| *p == purpose)
+            .unwrap();
+        let counts = &mut self.dials[i];
+        counts.completed += 1;
+        counts
+    }
+
     fn mode_basis(
         &self,
         local: NodeId,
@@ -619,18 +666,22 @@ impl Monitor {
 
     pub(super) fn failed(&self, direction: Direction, timeout: bool) {
         let mut s = self.0.lock();
-        if matches!(direction, Direction::OutboundMissing) {
-            s.missing_failures = s.missing_failures.saturating_add(1);
+        if let Direction::Outbound(feed) = direction {
+            if feed == Some(Feed::Missing) {
+                s.missing_failures = s.missing_failures.saturating_add(1);
+            }
+            #[cfg(test)]
+            {
+                let counts = s.completed(feed);
+                counts.failed += 1;
+                counts.timed_out += u64::from(timeout);
+            }
         }
         let count = match (direction, timeout) {
             (Direction::Inbound, false) => &mut s.failures.inbound_errors,
             (Direction::Inbound, true) => &mut s.failures.inbound_timeouts,
-            (Direction::Outbound | Direction::OutboundMissing, false) => {
-                &mut s.failures.outbound_errors
-            }
-            (Direction::Outbound | Direction::OutboundMissing, true) => {
-                &mut s.failures.outbound_timeouts
-            }
+            (Direction::Outbound(_), false) => &mut s.failures.outbound_errors,
+            (Direction::Outbound(_), true) => &mut s.failures.outbound_timeouts,
         };
         *count = count.saturating_add(1);
     }
@@ -641,14 +692,30 @@ impl Monitor {
     }
 
     #[cfg(test)]
-    pub(super) fn missing_counts(&self) -> (u64, u64, u64, u64) {
+    pub(super) fn loopback_traffic(&self) -> LoopbackTraffic {
         let s = self.0.lock();
-        (
-            s.missing_requests,
-            s.missing_failures,
-            s.missing_deferred,
-            s.missing_growth_deferred,
-        )
+        LoopbackTraffic {
+            missing: (
+                s.missing_requests,
+                s.missing_failures,
+                s.missing_deferred,
+                s.missing_growth_deferred,
+            ),
+            failures: s.failures,
+            dials: s.dials,
+            reduced: s.cold_reduced,
+            late: s.late_preferred,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn loopback_reduced(&self) {
+        self.0.lock().cold_reduced += 1;
+    }
+
+    #[cfg(test)]
+    pub(super) fn loopback_late(&self) {
+        self.0.lock().late_preferred += 1;
     }
 
     pub(super) fn dropped(&self) {
@@ -660,10 +727,15 @@ impl Monitor {
         let mut s = self.0.lock();
         s.feed_requests = s.feed_requests.saturating_add(1);
         match feed {
-            Feed::Ordinary => (),
+            Feed::Ordinary | Feed::Cold | Feed::Resumed => (),
             Feed::Supplemental => s.renewal_samples = s.renewal_samples.saturating_add(1),
             Feed::Missing => s.missing_requests = s.missing_requests.saturating_add(1),
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn dial_succeeded(&self, purpose: Option<Feed>) {
+        self.0.lock().completed(purpose);
     }
 
     pub(super) fn missing_deferred(&self, growing: bool) {

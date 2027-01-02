@@ -47,6 +47,9 @@ mod rustfs;
 mod service_fleet;
 use service_fleet::{Services, Workload};
 
+#[path = "cell_group_discovery_rejoin.rs"]
+mod rejoin;
+
 type Issuer = rcgen::CertifiedIssuer<'static, rcgen::KeyPair>;
 
 // Force a publication after witness confirmation but before exclusion.
@@ -1024,6 +1027,13 @@ async fn exercise(
     }
     monitors.extend(cluster.hosts.iter().map(RaftCells::discovery_monitor));
     let mut required_revision = receipt.applied_revision();
+    let checks = rejoin::Checks {
+        hosts: &cluster.hosts,
+        origin: &observer,
+        obsolete,
+        histories,
+        seeds: &seeds,
+    };
     let mut baseline = Vec::new();
     if fallback {
         // The safety poll must still invalidate the removed boot on every
@@ -1039,7 +1049,7 @@ async fn exercise(
             suspended(monitor, receipt.applied_revision())?;
             let page = monitor.page(None, 1)?.context("post-removal trust")?;
             ensure!(page.eligible_peers + page.remote_participants == total - 2);
-            baseline.push((monitor.missing_counts(), monitor.failures()));
+            baseline.push(monitor.loopback_traffic());
         }
         if mixed_fallback {
             // Keep transport down through all service heartbeat checks and
@@ -1060,6 +1070,7 @@ async fn exercise(
             );
             return Ok(());
         }
+        Box::pin(checks.verify(rejoin::Stage::Suspended)).await?;
         // Stagger generation changes and require each new publisher to
         // have observed its predecessor before submitting the next CAS.
         // An automatic rejoin can advance the catalog twice between
@@ -1108,6 +1119,9 @@ async fn exercise(
             if index % 100 == 0 {
                 eprintln!("resumed {} of {} owners", index + 1, monitors.len());
             }
+            if index + 1 == monitors.len() / 2 {
+                Box::pin(checks.verify(rejoin::Stage::Rejoining)).await?;
+            }
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
         required_revision = previous.revision();
@@ -1130,19 +1144,46 @@ async fn exercise(
         .context("after isolated removal")?;
     if fallback {
         ensure!(baseline.len() == monitors.len());
+        Box::pin(checks.verify(rejoin::Stage::Converged)).await?;
         let (mut admitted, mut failed, mut deferred, mut outbound) = (0, 0, 0, 0);
         let mut growth = 0;
-        for (monitor, ((requests, failures, skipped, growing), prior)) in
-            monitors.iter().zip(baseline)
-        {
-            let (sent, errors, paused, progress) = monitor.missing_counts();
-            let transport = monitor.failures();
+        use super::observation::{DialOutcomes, Feed, DIAL_CLASSES};
+        let mut classes = [DialOutcomes::default(); DIAL_CLASSES.len()];
+        let (mut reduced, mut late) = (0, 0);
+        for (monitor, before) in monitors.iter().zip(baseline) {
+            let after = monitor.loopback_traffic();
+            reduced += after.reduced - before.reduced;
+            late += after.late - before.late;
+            let (requests, failures, skipped, growing) = before.missing;
+            let (sent, errors, paused, progress) = after.missing;
+            let prior = before.failures;
+            let transport = after.failures;
             let attempts = sent - requests;
             let misses = errors - failures;
             let failed_dials = (transport.outbound_errors - prior.outbound_errors)
                 + (transport.outbound_timeouts - prior.outbound_timeouts);
             ensure!(misses <= attempts && misses <= failed_dials);
             ensure!(progress - growing <= paused - skipped);
+            let mut classified = 0;
+            let mut deadlines = 0;
+            for (i, (_, purpose)) in DIAL_CLASSES.iter().enumerate() {
+                let end = after.dials[i];
+                let start = before.dials[i];
+                let count = end.completed - start.completed;
+                let lost = end.failed - start.failed;
+                let expired = end.timed_out - start.timed_out;
+                ensure!(expired <= lost && lost <= count);
+                if *purpose == Some(Feed::Missing) {
+                    ensure!(lost == misses && count <= attempts);
+                }
+                classes[i].completed += count;
+                classes[i].failed += lost;
+                classes[i].timed_out += expired;
+                classified += lost;
+                deadlines += expired;
+            }
+            ensure!(classified == failed_dials);
+            ensure!(deadlines == transport.outbound_timeouts - prior.outbound_timeouts);
             growth += progress - growing;
             admitted += attempts;
             failed += misses;
@@ -1150,6 +1191,13 @@ async fn exercise(
             outbound += failed_dials;
         }
         eprintln!("resume only: {outbound} outbound failures, missing peers: {admitted} admitted, {failed} failed, {deferred} deferred");
+        eprintln!("resume cold: {reduced} reduced rounds, {late} late preferences");
+        for ((name, _), counts) in DIAL_CLASSES.iter().zip(classes) {
+            eprintln!(
+                "resume dials {name}: {} completed, {} failed, {} timed out",
+                counts.completed, counts.failed, counts.timed_out
+            );
+        }
         eprintln!(
             "resume deferrals: {growth} during growth, {} during backoff",
             deferred - growth
