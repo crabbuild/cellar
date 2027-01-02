@@ -361,6 +361,22 @@ async fn saturated_shard_preserves_live_instances_and_reclaims_expired_slots() -
                 serde_json::from_slice::<Vec<serde_json::Value>>(&original)?.len(),
                 64
             );
+            // When neither publication nor rollback can read the page,
+            // the failed host stays private and retirement must retry.
+            bucket.put(key, vec![0; 65_537]).await?;
+            let slot = ids_in_shard("next", 0, 1).remove(0);
+            let failed = next
+                .set_fleet_services(Some(config("next", 0, 1)?))
+                .await
+                .unwrap_err();
+            ensure!(
+                failed.to_string().contains("withdrawal is pending"),
+                "{failed:#}"
+            );
+            assert!(next.set_service_ready(&slot, true).await.is_err());
+            assert!(next.set_fleet_services(None).await.is_err());
+            bucket.put(key, original.clone()).await?;
+            next.set_fleet_services(None).await?;
             let error = next
                 .set_fleet_services(Some(config("next", 0, 1)?.split_depth(0)?))
                 .await
