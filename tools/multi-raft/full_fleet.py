@@ -10,6 +10,8 @@ Each serial admission ends at its first verified application response. At
 --rate 1000, 100 callers send hot bursts of 20 or evenly spaced uniform calls.
 Use --idle-reads-under 100 and --assignment-reads-per-thousand-under 50 to
 enforce fleet and application budgets independently after all windows.
+Use --rejoin to suspend all listeners before load and repair, then verify
+all surviving processes and both repaired groups through staged Foca rejoin.
 """
 
 import argparse
@@ -26,6 +28,7 @@ import tempfile
 import time
 
 import discovery_scale
+import rejoin_evidence
 import store_probe
 import trial_clock
 
@@ -83,6 +86,15 @@ def rates(sample, rate, production_archive=False):
     if sample["window"] == "repair":
         if work != {"groups": 2, "receipts": 4, "archive_interval_ms": interval}:
             raise ValueError("Incomplete repair")
+    elif sample["window"] == "rejoin":
+        attempts = http["attempts"]
+        if (work != dict(archive_interval_ms=interval, assignments=3 * 996, load_replays=120,
+                         quorum_writes=12, exact_replays=12, linearizable_reads=12)
+                or sample["leases_renewed"] != 3 or attempts.get("lease", {}).get("PUT", 0) < 3
+                or attempts.get("heartbeat", {}).get("PUT", 0) < 32
+                or attempts.get("fleet_head", {}).get("GET", 0) < 1
+                or attempts.get("fleet_head", {}).get("PUT", 0) < 999):
+            raise ValueError("Incomplete S3 rejoin workload, lease or publication evidence")
     else:
         active = sample["window"] != "idle"
         if (duration < 30 or sample["leases_renewed"] != 4 or work["managed_trust_reads"] <= 0
@@ -94,7 +106,7 @@ def rates(sample, rate, production_archive=False):
             raise ValueError("Incomplete lease, trust, heartbeat or application evidence")
     reads = sum(totals[k] for k in ("GET", "HEAD", "LIST"))
     writes = sum(totals[k] for k in ("PUT", "POST", "DELETE"))
-    if sample["window"] != "repair":
+    if sample["window"] not in ("repair", "rejoin"):
         phases = work.get("assignment_phase_reads")
         observed = work.get("assignment_reads")
         gates = http["attempts"].get("service_grant", {}).get("GET", 0)
@@ -116,11 +128,24 @@ def rates(sample, rate, production_archive=False):
     })
 
 
-def verify(output, rate, production_archive=False):
+def verify(output, rate, production_archive=False, *, rejoin=False):
     rows = [rates(json.loads(s[len(WINDOW):]), rate, production_archive)
             for s in output.splitlines() if s.startswith(WINDOW)]
-    if [r["window"] for r in rows] != ["idle", "hot", "uniform", "repair"]:
+    expected = ["idle", "hot", "uniform", "repair"]
+    if rejoin:
+        expected.append("rejoin")
+    if [r["window"] for r in rows] != expected:
         raise ValueError("Missing, duplicate or misplaced S3 window")
+    if rejoin:
+        # These windows start after all Foca listeners close and end before
+        # membership changes. No discovery generation can legitimately advance.
+        for row in rows[:3]:
+            attempts = row["http"]["attempts"]
+            if any(method in attempts["fleet_head"] for method in ("PUT", "POST", "DELETE")):
+                raise ValueError("Fleet head mutation during suspended steady state")
+            # Compare to the unbatched schedule of one PUT per service every 5 s.
+            if attempts["heartbeat"]["PUT"] * 50_000 > 996 * row["elapsed_ms"]:
+                raise ValueError("Heartbeat attempts exceeded 10% of the individual schedule")
     for proof in ("verified 996 service-only publications outside the managed roster",
                   "verified automatic heartbeat takeover shards=32 epoch=2",
                   "verified automatic heartbeat takeover shards=32 epoch=3",
@@ -153,7 +178,8 @@ def address():
         return "127.0.0.1:" + str(sock.getsockname()[1])
 
 
-def run(binary, out, rate, work, version_all=False, production_archive=False):
+def run(binary, out, rate, work, version_all=False, production_archive=False, *, rejoin=False):
+    test_name = rejoin_evidence.RUSTFS_REJOIN if rejoin else TEST
     addr = address()
     endpoint = "http://" + addr
     bucket = "cellule-all-paths-" + secrets.token_hex(8)
@@ -189,7 +215,7 @@ def run(binary, out, rate, work, version_all=False, production_archive=False):
         with trial_clock.observe() as clock, (work / "events").open("w+") as events:
             result = subprocess.run(
                 [binary, "--exact", "--test-threads=1", "--format=pretty", "--color=never",
-                 "--ignored", "--nocapture", TEST], env=env, stderr=events, stdout=subprocess.PIPE,
+                 "--ignored", "--nocapture", test_name], env=env, stderr=events, stdout=subprocess.PIPE,
                 text=True, timeout=7200)
             events.seek(0)
             trace = events.read()
@@ -201,12 +227,14 @@ def run(binary, out, rate, work, version_all=False, production_archive=False):
         (out / "clock.json").write_text(json.dumps(clock) + "\n")
         print("Libtest exit", result.returncode, "in", round(elapsed, 2), "seconds", flush=True)
         result.check_returncode()
-        discovery_scale.verify(result.stdout, [TEST])
+        discovery_scale.verify(result.stdout, [test_name])
         joins = registration(trace)
         trial_clock.verify(clock)
         if server.poll() is not None:
             raise RuntimeError("Private store lost during trial")
-        rows = verify(trace, rate, production_archive)
+        rows = verify(trace, rate, production_archive, rejoin=rejoin)
+        if rejoin:
+            recovery = rejoin_evidence.trial(trace + "\n" + result.stdout, 7, rustfs=True)
         # The independent version inventory is outside all timed windows.
         base = prefix + "/full-fleet/materialized/tenant/hosts/raft/" + "01" * 16 + "/fleet/"
         history = store_probe.version_inventory(endpoint, history_bucket, access, secret, base + "availability-batches/")
@@ -221,6 +249,8 @@ def run(binary, out, rate, work, version_all=False, production_archive=False):
         report = dict(binary_sha256=digest, version_all=version_all, backend=subprocess.check_output(
             ["rustfs", "--version"], text=True).splitlines()[0], checks=checks, history=history,
             clock=clock, seconds=elapsed, registration=joins, samples=rows)
+        if rejoin:
+            report["rejoin"] = recovery
         (out / "report.json").write_text(json.dumps(report, indent=2) + "\n")
         print("Serial registration through first verified response", joins)
         for row in rows:
@@ -246,6 +276,8 @@ def main():
                         help="exclusive limit on combined resolve, confirm and admit reads per 1000 assignments")
     parser.add_argument("--production-archive", action="store_true",
                         help="use the default 10 s background archive interval instead of the 100 ms stress fixture")
+    parser.add_argument("--rejoin", action="store_true",
+                        help="suspend Foca before load, repair both groups, then resume all 999 survivors")
     parser.add_argument("--version-all", action="store_true",
                         help="retain versions for every storage path in one bucket")
     args = parser.parse_args()
@@ -260,7 +292,8 @@ def main():
     out = args.output.resolve()
     out.mkdir()
     with tempfile.TemporaryDirectory(prefix="store-", dir=out) as work:
-        rows = run(args.binary.resolve(strict=True), out, args.rate, Path(work), args.version_all, args.production_archive)
+        rows = run(args.binary.resolve(strict=True), out, args.rate, Path(work), args.version_all,
+                   args.production_archive, rejoin=args.rejoin)
     if args.idle_reads_under is not None:
         check_idle_budget(rows[0], args.idle_reads_under)
     if limit is not None:

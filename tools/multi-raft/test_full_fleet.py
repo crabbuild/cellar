@@ -19,12 +19,38 @@ class FleetTraffic(unittest.TestCase):
                         target_per_sec=100, callers=100, burst=2 if label == "hot" else 1, p99_ms=35)
         if label == "repair":
             work = dict(groups=2, receipts=4)
+        if label == "rejoin":
+            work = dict(assignments=2988, load_replays=120, quorum_writes=12, exact_replays=12,
+                        linearizable_reads=12)
         work["archive_interval_ms"] = 100
-        return dict(window=label, elapsed_ms=30000, leases_renewed=4, workload=work, http=dict(
+        row = dict(window=label, elapsed_ms=30000, leases_renewed=4, workload=work, http=dict(
             attempts=dict(heartbeat=dict(PUT=192, GET=330), fleet_head=dict(GET=1180 if active else 1200),
                           service_grant=dict(GET=20) if active else {},
                           lease=dict(PUT=30, HEAD=30), ordinary=dict(LIST=30)),
             read_detail={}, statuses={"200": 1812}, pending=0, cancelled=0))
+        if label == "rejoin":
+            row.update(elapsed_ms=500000, leases_renewed=3)
+            row["http"]["attempts"]["fleet_head"]["PUT"] = 999
+            row["http"]["statuses"]["200"] += 999
+        return row
+
+    def test_rejoin_requires_every_publication_and_replayed_load_receipt(self):
+        row = self.sample("rejoin")
+        full_fleet.rates(row, 100)
+        for key in ("assignments", "load_replays", "quorum_writes", "exact_replays", "linearizable_reads"):
+            work = row["workload"]
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, "S3 rejoin"):
+                full_fleet.rates(row | {"workload": work | {key: work[key] - 1}}, 100)
+        for leases in (2, 4):
+            with self.assertRaisesRegex(ValueError, "S3 rejoin"):
+                full_fleet.rates(row | {"leases_renewed": leases}, 100)
+        for category, count in (("fleet_head", 998), ("lease", 2), ("heartbeat", 31)):
+            sample = self.sample("rejoin")
+            http = sample["http"]
+            http["statuses"]["200"] -= http["attempts"][category]["PUT"] - count
+            http["attempts"][category]["PUT"] = count
+            with self.subTest(category=category), self.assertRaisesRegex(ValueError, "S3 rejoin"):
+                full_fleet.rates(sample, 100)
 
     def test_archive_mode_and_read_breakdown_are_verified(self):
         sample = self.sample("uniform")
@@ -125,6 +151,20 @@ class FleetTraffic(unittest.TestCase):
                  "verified 996 current service heartbeats after repair, minimum sequence 5",
                  "verified 996 withdrawals in 12500 ms, 0 services retained"]
         self.assertEqual(len(full_fleet.verify("\n".join(rows), 100)), 4)
+        extended = "\n".join([*rows, full_fleet.WINDOW + json.dumps(self.sample("rejoin"))])
+        self.assertEqual(len(full_fleet.verify(extended, 100, rejoin=True)), 5)
+        for family, puts, error in (("fleet_head", 1, "head mutation"), ("heartbeat", 598, "10%")):
+            idle = self.sample("idle")
+            counts = idle["http"]["attempts"][family]
+            idle["http"]["statuses"]["200"] += puts - counts.get("PUT", 0)
+            counts["PUT"] = puts
+            invalid = extended.replace(rows[0], full_fleet.WINDOW + json.dumps(idle))
+            with self.assertRaisesRegex(ValueError, error):
+                full_fleet.verify(invalid, 100, rejoin=True)
+        with self.assertRaisesRegex(ValueError, "misplaced"):
+            full_fleet.verify(extended, 100)
+        with self.assertRaisesRegex(ValueError, "misplaced"):
+            full_fleet.verify("\n".join(rows), 100, rejoin=True)
         for old, new in (("epoch=2", "epoch=20"), ("sequence 5", "sequence 1"),
                          ("sequence 5", "sequence 0"), ("0 services retained", "1 service retained")):
             with self.assertRaises(ValueError):

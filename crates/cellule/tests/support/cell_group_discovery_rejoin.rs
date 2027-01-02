@@ -19,6 +19,7 @@ pub(super) struct Checks<'a> {
     pub histories: [GroupHistory; 2],
     pub seeds: &'a [SeededCells],
     pub named: Option<Arc<AtomicUsize>>,
+    pub recovery: Option<&'a service_fleet::benchmark::Recovery>,
 }
 
 impl Checks<'_> {
@@ -26,6 +27,9 @@ impl Checks<'_> {
         // The named driver sends one call at a time. The first completion
         // could already be in flight. The second must have started here.
         let initial = self.named.as_ref().map(|n| n.load(Ordering::Acquire));
+        if let Some(recovery) = self.recovery {
+            Box::pin(recovery.verify_services(stage)).await?;
+        }
         // The original command and the post-repair write used sequences 1 and 2.
         let sequence = match stage {
             Stage::Suspended => 3,
@@ -49,13 +53,14 @@ impl Checks<'_> {
                     )
                     .await
                     .with_context(|| format!("{stage:?} write group {group} cell {i}"))?;
+                let load_writes = self.recovery.map_or(0, |r| r.load_writes(i));
                 ensure!(
                     receipt.id == id
                         && receipt.durability == Durability::Quorum
                         && receipt.result == ([7i64, 11][i] + sequence as i64 - 1).to_be_bytes()
                         && receipt.version.history == *cell
                         && receipt.version.sequence.get()
-                            == original.version.sequence.get() + sequence - 1
+                            == original.version.sequence.get() + load_writes + sequence - 1
                         && receipt.witness.group == history
                         && receipt.witness.position.index > original.witness.position.index
                 );
@@ -66,6 +71,11 @@ impl Checks<'_> {
             fixture::movement::transfer_to_replacement(self.hosts, self.obsolete, history).await?;
             for (i, (write, until)) in writes.into_iter().enumerate() {
                 let handle = replacement.cell(seed.cells[i].clone())?;
+                if matches!(stage, Stage::Suspended) && i == 0 {
+                    if let Some(recovery) = self.recovery {
+                        Box::pin(recovery.replay_load(replacement, &write, group)).await?;
+                    }
+                }
                 let replay = handle
                     .command(
                         &handle.contract("Add")?,

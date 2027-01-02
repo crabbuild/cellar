@@ -3,7 +3,7 @@
 //! Count HTTP requests at the S3 client boundary for the entire mixed fleet.
 //! The managed fixture, service publishers and ordinary lease workers all
 //! use this one meter. No application probes run in the idle interval.
-use super::super::{rustfs::StoreConfig, RaftDiscoveryMode, SeededCells};
+use super::super::{rejoin::Stage, rustfs::StoreConfig, RaftDiscoveryMode, SeededCells};
 use super::{asyncrt, mono_ms, sleep, ApplicationProbe, AssignmentLoad, Monitor};
 use anyhow::{ensure, Context, Result};
 use cellule::bucket::{Bucket, StorageBackend};
@@ -223,9 +223,10 @@ impl Window {
             .keys()
             .all(|&s| s > 0 && s < 500 && s != 403 && s != 401));
         if self.name != "repair" {
+            let expected = if self.name == "rejoin" { 3 } else { 4 };
             ensure!(
-                renewed == 4,
-                "expected lease renewal by all four storage hosts"
+                renewed == expected,
+                "expected lease renewal by all {expected} live storage hosts"
             );
             for (path, verb) in [("heartbeat", "PUT"), ("fleet_head", "GET")] {
                 ensure!(
@@ -295,6 +296,18 @@ impl Meter {
         }
     }
 
+    pub(in super::super) fn rejoin(
+        &self,
+        load: AssignmentLoad,
+        committed: Vec<Committed>,
+    ) -> Recovery {
+        Recovery {
+            load,
+            committed,
+            window: self.begin("rejoin"),
+        }
+    }
+
     pub(in super::super) async fn run(
         &self,
         load: &AssignmentLoad,
@@ -302,7 +315,8 @@ impl Meter {
         revision: u64,
         host: &RaftCells,
         seeds: &[SeededCells],
-    ) -> Result<()> {
+        suspended: bool,
+    ) -> Result<Vec<Committed>> {
         ensure!(load.targets.len() == 996 && monitors.len() == 1000 && seeds.len() == 2);
         let rate = match std::env::var("CELLULE_BENCH_ASSIGNMENTS_PER_SEC") {
             Ok(value) => value.parse::<usize>()?,
@@ -310,9 +324,10 @@ impl Meter {
             Err(error) => return Err(error.into()),
         };
         ensure!((1..=1000).contains(&rate));
+        let mut committed = Vec::new();
         for name in ["idle", "hot", "uniform"] {
             sleep(Duration::from_secs(5)).await;
-            check(monitors, revision)?;
+            check(monitors, revision, suspended)?;
             let before = load.catalog.object_traffic().activity;
             let window = self.begin(name);
             let mut workload = if name == "idle" {
@@ -321,7 +336,7 @@ impl Meter {
             } else {
                 let (calls, writes) = futures_util::join!(
                     assignments(load, name == "hot", rate, window.start),
-                    commands(host, seeds, name == "hot", window.start)
+                    commands(host, seeds, name == "hot", window.start, suspended)
                 );
                 if calls.is_err() || writes.is_err() {
                     if let Some(sample) = self.0.lock().take() {
@@ -332,7 +347,9 @@ impl Meter {
                     }
                 }
                 let mut work = calls.with_context(|| format!("{name} assignments"))?;
-                work["quorum_writes"] = json!(writes?);
+                let writes = writes?;
+                work["quorum_writes"] = json!(writes.len());
+                committed.extend(writes);
                 work
             };
             let after = load.catalog.object_traffic().activity;
@@ -350,14 +367,119 @@ impl Meter {
             workload["managed_trust_reads"] = json!(trust);
             window.finish(workload).await?;
             ensure!(trust > 0, "no independent trust polls");
-            check(monitors, revision)?;
+            check(monitors, revision, suspended)?;
         }
-        Ok(())
+        ensure!(committed.len() == 2 * SECONDS * seeds.len());
+        Ok(committed)
     }
 }
 
-fn check(monitors: &[Monitor], revision: u64) -> Result<()> {
+pub(in super::super) struct Committed {
+    receipt: CommandReceipt,
+    until: u64,
+    delta: i64,
+}
+
+pub(in super::super) struct Recovery {
+    load: AssignmentLoad,
+    committed: Vec<Committed>,
+    window: Window,
+}
+
+impl Recovery {
+    // Each load window commits one command per second to the first cell
+    // of each group. Opposite deltas restore its value but advance its version.
+    pub(in super::super) fn load_writes(&self, cell: usize) -> u64 {
+        if cell == 0 {
+            2 * SECONDS as u64
+        } else {
+            0
+        }
+    }
+
+    // A duplicate returns its stored result alongside the *current* observation.
+    // The entire sweep must leave the replacement's latest witness unchanged.
+    pub(in super::super) async fn replay_load(
+        &self,
+        host: &RaftCells,
+        latest: &CommandReceipt,
+        group: usize,
+    ) -> Result<()> {
+        let history = &latest.version.history;
+        let cell = host.cell(history.clone())?;
+        let mut count = 0;
+        for write in self
+            .committed
+            .iter()
+            .filter(|w| w.receipt.version.history == *history)
+        {
+            let original = &write.receipt;
+            let replay = cell
+                .command(
+                    &cell.contract("Add")?,
+                    write.delta.to_be_bytes().to_vec(),
+                    CommandOptions::new(original.id, write.until),
+                )
+                .await?;
+            ensure!(
+                replay.id == original.id
+                    && replay.result == original.result
+                    && replay.durability == Durability::Quorum
+                    && replay.version.covers(&original.version) == Ok(true)
+                    && replay.version == latest.version
+                    && replay.witness == latest.witness,
+                "load replay changed the repaired observation for group {group} command {count}"
+            );
+            count += 1;
+        }
+        ensure!(count == 2 * SECONDS);
+        eprintln!(
+            "rejoin Suspended: verified {count} pre-loss receipts on voter 4 for group {group}"
+        );
+        Ok(())
+    }
+
+    pub(in super::super) async fn verify_services(&self, stage: Stage) -> Result<()> {
+        let targets = &self.load.targets;
+        ensure!(targets.len() == 996);
+        // Establish new authenticated connections to every original process.
+        // Bound concurrent dials and drain each batch even if a call fails.
+        for batch in targets.chunks(16) {
+            let calls = batch.iter().map(|(resolver, address, peer)| {
+                ApplicationProbe::assign(resolver, *address, *peer)
+            });
+            for result in futures_util::future::join_all(calls).await {
+                result.with_context(|| format!("{stage:?} service assignment"))?;
+            }
+        }
+        eprintln!(
+            "rejoin {stage:?}: verified {} original service process echoes",
+            targets.len()
+        );
+        Ok(())
+    }
+
+    pub(in super::super) async fn finish(self) -> Result<()> {
+        self.window
+            .finish(json!({
+                "assignments": 3 * self.load.targets.len(),
+                "load_replays": self.committed.len(),
+                "quorum_writes": 12, "exact_replays": 12, "linearizable_reads": 12,
+            }))
+            .await
+    }
+}
+
+fn check(monitors: &[Monitor], revision: u64, suspended: bool) -> Result<()> {
     for owner in monitors {
+        if suspended {
+            super::super::suspended(owner, revision)?;
+            ensure!(
+                owner.loopback_load_ready(revision, true),
+                "stale suspended owner"
+            );
+            continue;
+        }
         let page = owner.page(None, 1)?.context("missing owner")?;
         ensure!(
             page.fresh
@@ -424,8 +546,14 @@ async fn assignments(
     }))
 }
 
-async fn commands(host: &RaftCells, seeds: &[SeededCells], hot: bool, start: u64) -> Result<usize> {
-    let mut total = 0;
+async fn commands(
+    host: &RaftCells,
+    seeds: &[SeededCells],
+    hot: bool,
+    start: u64,
+    suspended: bool,
+) -> Result<Vec<Committed>> {
+    let mut committed = Vec::new();
     // Each even-length window restores the initial value before the existing
     // receipt and post-repair image checks. Use independent client IDs.
     for i in 0..SECONDS {
@@ -435,7 +563,9 @@ async fn commands(host: &RaftCells, seeds: &[SeededCells], hot: bool, start: u64
             let client =
                 ClientId::new([u8::try_from(30 + i + if hot { 0 } else { SECONDS })?; 16])?;
             let id = CommandId::new(client, 1)?;
-            let until = u64::try_from(asyncrt::wall_ms())? + 60_000;
+            // Keep the original request valid through both load windows and repair.
+            let until =
+                u64::try_from(asyncrt::wall_ms())? + if suspended { 300_000 } else { 60_000 };
             let delta = if i.is_multiple_of(2) { 1i64 } else { -1i64 };
             let receipt = cell
                 .command(
@@ -447,11 +577,19 @@ async fn commands(host: &RaftCells, seeds: &[SeededCells], hot: bool, start: u64
             ensure!(
                 receipt.id == id
                     && receipt.durability == Durability::Quorum
+                    && receipt.version.history == seed.cells[0]
+                    && receipt.version.sequence.get()
+                        == seed.receipts[0].version.sequence.get()
+                            + (i + 1 + if hot { 0 } else { SECONDS }) as u64
                     && receipt.result == (if delta == 1 { 8i64 } else { 7i64 }).to_be_bytes()
             );
-            total += 1;
+            committed.push(Committed {
+                receipt,
+                until,
+                delta,
+            });
         }
     }
     asyncrt::sleep_until(start + SECONDS as u64 * 1000).await;
-    Ok(total)
+    Ok(committed)
 }

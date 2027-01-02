@@ -266,6 +266,17 @@ fn rustfs_all_paths_thousand() -> Result<()> {
     )
 }
 
+#[test]
+#[ignore = "requires private RustFS buckets for the catalog, RF3 and versioned heartbeats"]
+fn rustfs_all_paths_thousand_rejoin() -> Result<()> {
+    pooled_trial(
+        0,
+        Services::Full(service_fleet::benchmark::Meter::default()),
+        true,
+        7,
+    )
+}
+
 #[tokio::test]
 #[ignore = "requires a private versioned loopback RustFS bucket"]
 async fn rustfs_carried_heartbeat_rechecks_original_version() -> Result<()> {
@@ -535,6 +546,7 @@ async fn boot(
                 services,
                 Services::None
                     | Services::Registered(_)
+                    | Services::Full(_)
                     | Services::Hybrid(_)
                     | Services::Churn
                     | Services::Load { .. }
@@ -892,6 +904,7 @@ async fn exercise(
     // listeners, including the four managed hosts.
     let mut writes = None;
     let mut repair = None;
+    let mut recovery = None;
     let mut named = None;
     if let Some(workload) = load {
         if !matches!(workload, Workload::Named(_)) {
@@ -901,9 +914,13 @@ async fn exercise(
             Workload::Named(calls) => named = Some(calls),
             Workload::Load(load) => Box::pin(load.run(&before, revision, fallback)).await?,
             Workload::Full(load, meter) => {
-                ensure!(!fallback);
-                Box::pin(meter.run(&load, &before, revision, &observer, &seeds)).await?;
+                let committed =
+                    Box::pin(meter.run(&load, &before, revision, &observer, &seeds, fallback))
+                        .await?;
                 repair = Some(meter.begin("repair"));
+                if fallback {
+                    recovery = Some((load, meter, committed));
+                }
             }
             Workload::Churn(churn) => {
                 ensure!(monitors.len() == services.len());
@@ -1067,6 +1084,7 @@ async fn exercise(
     }
     monitors.extend(cluster.hosts.iter().map(RaftCells::discovery_monitor));
     let mut required_revision = receipt.applied_revision();
+    let recovery = recovery.map(|(load, meter, committed)| meter.rejoin(load, committed));
     let checks = rejoin::Checks {
         hosts: &cluster.hosts,
         origin: &observer,
@@ -1074,6 +1092,7 @@ async fn exercise(
         histories,
         seeds: &seeds,
         named,
+        recovery: recovery.as_ref(),
     };
     let mut baseline = Vec::new();
     let mut last_resume = None;
@@ -1093,9 +1112,9 @@ async fn exercise(
             ensure!(page.eligible_peers + page.remote_participants == total - 2);
             baseline.push(monitor.loopback_traffic());
         }
-        if mixed_fallback && checks.named.is_none() {
+        if mixed_fallback && checks.named.is_none() && recovery.is_none() {
             // Keep transport down through all service heartbeat checks and
-            // withdrawals. Named and managed-only trials resume separately.
+            // withdrawals in the availability-only trials.
             for host in &cluster.hosts {
                 ensure!(
                     RaftCellsOperator::new(host)
@@ -1235,6 +1254,9 @@ async fn exercise(
     if fallback {
         ensure!(baseline.len() == monitors.len());
         Box::pin(checks.verify(rejoin::Stage::Converged)).await?;
+        if let Some(recovery) = recovery {
+            recovery.finish().await?;
+        }
         let (mut admitted, mut failed, mut deferred, mut outbound) = (0, 0, 0, 0);
         let mut growth = 0;
         use super::observation::{DialOutcomes, Feed, DIAL_CLASSES};

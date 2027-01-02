@@ -1,6 +1,6 @@
 # Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
-"""Validate each managed rejoin independently in a streamed discovery-scale log."""
+"""Validate one complete managed, mixed or RustFS rejoin at a time."""
 
 import json
 from pathlib import Path
@@ -9,13 +9,15 @@ import sys
 
 import discovery_scale as scale
 
+RUSTFS_REJOIN = "raft::discovery::quorum_tests::rustfs_all_paths_thousand_rejoin"
 
-def trial(output, partitions, *, mixed=False):
+
+def trial(output, partitions, *, mixed=False, rustfs=False):
     cases = {1: scale.FALLBACK_LOOPBACK, 7: scale.PARTITION_FALLBACK}[partitions]
-    if mixed:
-        if partitions != 7:
-            raise ValueError("Expected seven partitions in the named rejoin trial")
-        cases = scale.NAMED_REJOIN
+    if mixed or rustfs:
+        if partitions != 7 or mixed == rustfs:
+            raise ValueError("Expected one service profile across seven partitions")
+        cases = (RUSTFS_REJOIN,) if rustfs else scale.NAMED_REJOIN
     scale.verify(output, cases)
     suffix = "" if partitions == 1 else " across 7 partitions"
     cursor = 0
@@ -31,7 +33,13 @@ def trial(output, partitions, *, mixed=False):
     calls = {}
 
     def checkpoint(stage):
-        if mixed:
+        if rustfs:
+            take(f"rejoin {stage}: verified 996 original service process echoes")
+            if stage == "Suspended":
+                for group in range(2):
+                    take(f"rejoin Suspended: verified 60 pre-loss receipts on voter 4 for group {group}")
+            calls[stage] = 996
+        elif mixed:
             [pair] = take(rf"named {stage}: completed echoes advanced from (\d+) to (\d+)")
             before, after = map(int, pair)
             if before < max((v["after"] for v in calls.values()), default=0) or after < before + 2:
@@ -41,29 +49,48 @@ def trial(output, partitions, *, mixed=False):
              "4 linearizable reads on voter 4 across 2 RF3 groups")
 
     convergence = r"converged: 1000 owners in (\d+) ms" + suffix
-    if mixed:
-        take("verified 984 service-only publications outside the managed roster")
-        take(r"registered 984 live services, 0 prepublished, launch \d+ ms")
+    if mixed or rustfs:
+        boots = 996 if rustfs else 984
+        take(f"verified {boots} service-only publications outside the managed roster")
+        take(rf"registered {boots} live services, 0 prepublished, launch \d+ ms")
         boundaries = list(re.finditer("^" + convergence + "$", output, re.M))
-        if len(boundaries) != 2 or boundaries[0].start() < cursor:
-            raise ValueError("Missing initial or rotated named roster")
+        if len(boundaries) != (3 if rustfs else 2) or boundaries[0].start() < cursor:
+            raise ValueError("Missing or misplaced service convergence barrier")
         cursor = boundaries[0].end()
-        take("verified service rejoin at generation 2")
-        take("verified rejection of authenticated cross-partition announcement")
+        if rustfs:
+            # The extra pre-load barrier precedes both heartbeat handoffs.
+            pre_load = int(boundaries[0].group(1))
+            take("verified automatic heartbeat takeover shards=32 epoch=2")
+            take("verified automatic heartbeat takeover shards=32 epoch=3")
+        else:
+            take("verified service rejoin at generation 2")
+            take("verified rejection of authenticated cross-partition announcement")
         if boundaries[1].start() < cursor:
-            raise ValueError("Rotated roster preceded the service challenge")
-        cursor = boundaries[1].end()
-        initial, rotated = (b.groups() for b in boundaries)
+            raise ValueError("Roster converged before the service challenge or handoffs")
+        cursor = boundaries[-1].end()
+        initial, rotated = (b.groups() for b in boundaries[-2:])
     else:
         initial, rotated = take(convergence, 2)
     take("all 1000 Foca listeners suspended before loss")
+    if rustfs:
+        for name in ("idle", "hot", "uniform", "repair"):
+            take("all-paths start " + name)
+            if name != "repair":
+                take(r'verified fleet S3 .*"window": *"' + name + '".*')
     take("verified two repaired RF3 groups, four cell receipts and terminal removal")
+    if rustfs:
+        take(r'verified fleet S3 .*"window": *"repair".*')
+        take("all-paths start rejoin")
     checkpoint("Suspended")
     take("resumed 1 of 999 owners")
+    if rustfs:
+        take("resumed 401 of 999 owners")
     checkpoint("Rejoining")
+    if rustfs:
+        take("resumed 501 of 999 owners")
     take("resumed 901 of 999 owners")
-    if mixed:
-        take("verified 984 unchanged service boots outside the managed roster after resume")
+    if mixed or rustfs:
+        take(f"verified {boots} unchanged service boots outside the managed roster after resume")
     [(advanced,)] = take(r"resumed all survivors, (\d+) publishers observed a later verified revision")
     [(payload,)] = take(r"verified rejoin convergence (.+)")
     view = json.loads(payload)
@@ -79,6 +106,8 @@ def trial(output, partitions, *, mixed=False):
         raise ValueError("Incomplete rejoin coverage or inconsistent sample times")
     [(resumed,)] = take(r"converged: 999 owners in (\d+) ms" + suffix)
     checkpoint("Converged")
+    if rustfs:
+        take(r'verified fleet S3 .*"window": *"rejoin".*')
     [totals] = take(r"resume only: (\d+) outbound failures, missing peers: "
                     r"(\d+) admitted, (\d+) failed, (\d+) deferred")
     failures, admitted, missed, deferred = map(int, totals)
@@ -100,7 +129,14 @@ def trial(output, partitions, *, mixed=False):
             or int(advanced) > 999 or int(late) > 999 or int(samples) > 3 * 999):
         raise ValueError("Rejoin totals do not reconcile")
     services = None
-    if mixed:
+    if rustfs:
+        [(minimum,)] = take(r"verified 996 current service heartbeats after repair, minimum sequence (\d+)")
+        take(r"verified 996 withdrawals in \d+ ms, 0 services retained")
+        if int(minimum) <= 1:
+            raise ValueError("Missing post-rejoin service heartbeat renewal")
+        services = dict(boots=996, process_echoes=sum(calls.values()), stages=calls,
+                        pre_load_ms=pre_load, minimum_heartbeat_sequence=int(minimum), withdrawn=996)
+    elif mixed:
         [(total,)] = take(r"verified (\d+) named application echoes across 984 service boots through RF3 repair")
         [(minimum,)] = take(r"verified 984 current service heartbeats after repair, minimum sequence (\d+)")
         take(r"verified 984 withdrawals in \d+ ms, 0 services retained")

@@ -56,7 +56,65 @@ def mixed():
     return output
 
 
+def rustfs():
+    output = sample(7).replace(scale.PARTITION_FALLBACK[0], evidence.RUSTFS_REJOIN)
+
+    def window(name):
+        return f'all-paths start {name}\nverified fleet S3 {{"window":"{name}"}}'
+
+    repair = "verified two repaired RF3 groups, four cell receipts and terminal removal"
+    output = output.replace(repair, "\n".join([
+        window("idle"), window("hot"), window("uniform"), "all-paths start repair", repair,
+        'verified fleet S3 {"window":"repair"}', "all-paths start rejoin",
+    ]))
+    for anchor, prefix in (
+            ("converged: 1000 owners in 5003", "verified 996 service-only publications outside the managed roster\n"
+             "registered 996 live services, 0 prepublished, launch 312000 ms\n"
+             "converged: 1000 owners in 9000 ms across 7 partitions\n"
+             "verified automatic heartbeat takeover shards=32 epoch=2\n"
+             "verified automatic heartbeat takeover shards=32 epoch=3"),
+            ("rejoin Suspended:", "rejoin Suspended: verified 996 original service process echoes\n"
+             "rejoin Suspended: verified 60 pre-loss receipts on voter 4 for group 0\n"
+             "rejoin Suspended: verified 60 pre-loss receipts on voter 4 for group 1"),
+            ("rejoin Rejoining:", "resumed 401 of 999 owners\nrejoin Rejoining: verified 996 original service process echoes"),
+            ("resumed 901 of 999 owners", "resumed 501 of 999 owners"),
+            ("resumed all survivors", "verified 996 unchanged service boots outside the managed roster after resume"),
+            ("rejoin Converged:", "rejoin Converged: verified 996 original service process echoes"),
+            ("resume only:", 'verified fleet S3 {"window":"rejoin"}'),
+            ("test " + evidence.RUSTFS_REJOIN, "verified 996 current service heartbeats after repair, minimum sequence 121\n"
+             "verified 996 withdrawals in 164000 ms, 0 services retained")):
+        output = output.replace(anchor, prefix + "\n" + anchor)
+    return output
+
+
 class RejoinEvidenceTests(unittest.TestCase):
+    def test_full_storage_rejoin_requires_ordered_process_and_quorum_proofs(self):
+        trial = rustfs()
+        result = evidence.trial(trial, 7, rustfs=True)
+        self.assertEqual(result["services"]["process_echoes"], 2988)
+        self.assertEqual(result["services"]["pre_load_ms"], 9000)
+        self.assertEqual(result["full_convergence_ms"]["initial"], 5003)
+        for old, new in (("996 original", "995 original"), ("60 pre-loss", "59 pre-loss"),
+                         ("for group 1", "for group 0"), ("996 unchanged", "995 unchanged"),
+                         ("Rejoining:", "Converged:"), ("sequence 121", "sequence 1"),
+                         ("0 services retained", "1 service retained"), ("live services", "seeds"),
+                         ("start repair", "start hot"), ('"window":"rejoin"', '"window":"repair"'),
+                         ("start idle", "start uniform"), ("1000 Foca", "999 Foca"),
+                         ("epoch=2", "epoch=3"), ("501 of", "401 of"),
+                         ("1000 owners in 9000", "999 owners in 9000"),
+                         (evidence.RUSTFS_REJOIN, scale.NAMED_REJOIN[0])):
+            with self.subTest(old=old), self.assertRaises(ValueError):
+                evidence.trial(trial.replace(old, new), 7, rustfs=True)
+        for line in ("verified automatic heartbeat takeover shards=32 epoch=2", "resumed 401 of 999 owners",
+                     "rejoin Suspended: verified 60 pre-loss receipts on voter 4 for group 0"):
+            moved = trial.replace(line + "\n", "").replace("resume only:", line + "\nresume only:")
+            with self.subTest(line=line), self.assertRaises(ValueError):
+                evidence.trial(moved, 7, rustfs=True)
+        with self.assertRaises(ValueError):
+            evidence.trial(trial, 7, mixed=True, rustfs=True)
+        with self.assertRaises(ValueError):
+            evidence.trial(trial, 1, rustfs=True)
+
     def test_profiles_must_pass_independently(self):
         one, seven = sample(1), sample(7)
         reports = evidence.report(seven + one + mixed())
