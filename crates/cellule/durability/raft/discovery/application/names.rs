@@ -19,6 +19,13 @@ pub struct FleetServiceName {
 }
 
 impl FleetServiceName {
+    pub(crate) fn group(digest: [u8; 32]) -> Self {
+        Self {
+            digest,
+            protocol: NonZeroU16::MIN,
+        }
+    }
+
     pub fn new(
         namespace: &str,
         service: &str,
@@ -67,13 +74,21 @@ pub struct FleetServiceInstances {
 /// Pull watch with a single bounded snapshot. Skipped changes resynchronize
 /// from one current immutable index. Failed reads leave the cursor intact.
 pub struct FleetServiceWatch {
-    resolver: FleetNamedService,
+    resolver: Option<FleetNamedService>,
     last: Option<FleetServiceInstances>,
     pub(crate) owner:
         Option<tokio::sync::watch::Receiver<Option<crate::raft::discovery::FleetServiceBoot>>>,
 }
 
 impl FleetServiceWatch {
+    pub(crate) fn unsupported() -> Self {
+        Self {
+            resolver: None,
+            last: None,
+            owner: None,
+        }
+    }
+
     pub async fn refresh(
         &mut self,
         timeout: Duration,
@@ -89,7 +104,12 @@ impl FleetServiceWatch {
             Ok(())
         };
         live()?;
-        let next = self.resolver.snapshot(timeout).await?;
+        let next = self
+            .resolver
+            .as_ref()
+            .ok_or(Error::IncompatibleProtocol)?
+            .snapshot(timeout)
+            .await?;
         live()?;
         if let Some(last) = &self.last {
             if next.revision < last.revision
@@ -140,26 +160,45 @@ impl FleetNamedService {
 
     pub fn watch(&self) -> FleetServiceWatch {
         FleetServiceWatch {
-            resolver: self.clone(),
+            resolver: Some(self.clone()),
             last: None,
             owner: None,
         }
     }
 
-    async fn snapshot(&self, timeout: Duration) -> Result<FleetServiceInstances, Error> {
+    pub(crate) async fn snapshot(&self, timeout: Duration) -> Result<FleetServiceInstances, Error> {
+        self.watch_partition(timeout, (0, 1), &mut None).await
+    }
+
+    pub(crate) async fn watch_partition(
+        &self,
+        timeout: Duration,
+        partition: (u16, u16),
+        cache: &mut Option<([u8; 32], FleetServiceInstances)>,
+    ) -> Result<FleetServiceInstances, Error> {
         if timeout < Duration::from_millis(1) || timeout > LIMIT {
             return Err(Error::Invalid);
         }
         let domain = self.catalog.service_domain();
         let reader = self.catalog.owned_client(domain.clone());
-        let (revision, instances) = domain
-            .run(reader.service_candidates(self.name.digest, timeout))
+        let prior = cache
+            .as_ref()
+            .map(|(root, snapshot)| (*root, &snapshot.instances));
+        let (revision, root, instances) = domain
+            .run(reader.service_candidates(self.name.digest, timeout, partition, prior))
             .await
             .map_err(|_| Error::Authority(FleetCatalogError::Closed))??;
-        Ok(FleetServiceInstances {
+        if cache.as_ref().is_some_and(|(prior, old)| {
+            revision < old.revision || (revision == old.revision && prior != &root)
+        }) {
+            return Err(Error::Superseded);
+        }
+        let result = FleetServiceInstances {
             revision,
             instances,
-        })
+        };
+        *cache = Some((root, result.clone()));
+        Ok(result)
     }
 
     /// Try up to eight distinct candidates within the original deadline.
@@ -221,9 +260,10 @@ impl FleetNamedService {
                             }
                             readers.entry((id, boot)).or_default().clone()
                         });
-                        match resolver
-                            .connect_boot(Duration::from_millis(remaining), Some(boot))
-                            .await
+                        match Box::pin(
+                            resolver.connect_boot(Duration::from_millis(remaining), Some(boot)),
+                        )
+                        .await
                         {
                             Err(Error::NotFound | Error::NotReady) => continue,
                             result => return result,

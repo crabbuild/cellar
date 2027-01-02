@@ -43,7 +43,26 @@ pub struct IndexCursor {
     key: String,
 }
 
+impl IndexEntry {
+    pub(crate) fn hash_prefix(&self) -> u16 {
+        let digest = hash(self.key.as_bytes());
+        u16::from_be_bytes([digest[0], digest[1]])
+    }
+}
+
 impl IndexCursor {
+    /// Private seek bound, never serialized. The empty key sorts before
+    /// every valid key with this exact hash.
+    pub(crate) fn before_prefix(root: [u8; 32], prefix: u16) -> Self {
+        let mut hash = [0; 32];
+        hash[..2].copy_from_slice(&prefix.to_be_bytes());
+        Self {
+            index: Some(root),
+            hash,
+            key: String::new(),
+        }
+    }
+
     /// Portable read position. It grants no access, freshness or mutation
     /// authority; the receiving API must check the cursor's index binding.
     pub fn to_token(&self) -> Result<String, CatalogError> {

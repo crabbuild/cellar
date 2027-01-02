@@ -19,6 +19,11 @@ use std::{
 };
 use tokio::{net::TcpListener, sync::watch};
 
+#[cfg(not(cellule_internal_tests))]
+mod workload;
+#[cfg(not(cellule_internal_tests))]
+pub use workload::{WorkloadGrant, WorkloadIdentity};
+
 type Credentials = (RaftFocaOptions, FleetServiceCredentials);
 type Issuer = Arc<
     dyn Fn(FleetServiceIssue, SocketAddr) -> BoxFuture<'static, Result<Credentials>> + Send + Sync,
@@ -26,9 +31,20 @@ type Issuer = Arc<
 type Declare =
     Box<dyn FnOnce(&mut ServiceDirectory, &FleetCatalog, &str, NonZeroU16) -> Result<()> + Send>;
 
-/// The platform's service-only grant for one process. The catalog selects
-/// the fleet and partitions independently of the application's storage role.
+/// Platform configuration for a managed service enrollment or a workload
+/// on an ordinary Fleet node. Discovery grants never confer ownership.
 pub struct Fleet {
+    source: Source,
+    client: Option<FleetServiceCredentials>,
+}
+
+enum Source {
+    Catalog(Box<Managed>),
+    #[cfg(not(cellule_internal_tests))]
+    Workload(Box<workload::Platform>),
+}
+
+struct Managed {
     catalog: FleetCatalog,
     enrollment: FleetServiceEnrollment,
     directory: PathBuf,
@@ -60,14 +76,35 @@ impl Fleet {
             "storage registration cannot serve as a discovery grant"
         );
         Ok(Self {
-            catalog: catalog.owned_client(catalog.service_domain()),
-            enrollment,
-            directory,
-            gossip,
-            issue: Arc::new(move |claim, addr| Box::pin(issuer(claim, addr))),
+            client: None,
+            source: Source::Catalog(Box::new(Managed {
+                catalog: catalog.owned_client(catalog.service_domain()),
+                enrollment,
+                directory,
+                gossip,
+                issue: Arc::new(move |claim, addr| Box::pin(issuer(claim, addr))),
+            })),
         })
     }
+
+    /// Provide a shared application identity for catalog dependencies declared
+    /// with requires. Ordinary Fleet issuers grant these on each renewal.
+    pub fn with_client_credentials(mut self, credentials: FleetServiceCredentials) -> Result<Self> {
+        ensure!(
+            matches!(self.source, Source::Catalog(_)),
+            "workload credentials come from the issuer"
+        );
+        self.client = Some(credentials);
+        Ok(self)
+    }
 }
+
+struct Required {
+    name: FleetServiceName,
+    capability: [u8; 32],
+}
+
+type Requirement = fn(&str, &str) -> Result<Required>;
 
 /// Declarative configuration for one service and its authorized dependencies.
 pub struct CelluleBuilder {
@@ -78,6 +115,7 @@ pub struct CelluleBuilder {
     bind: Option<SocketAddr>,
     advertise: Option<IpAddr>,
     dependencies: Vec<Declare>,
+    required: Vec<(String, Requirement)>,
     concurrency: NonZeroU16,
     drain: Duration,
 }
@@ -85,10 +123,13 @@ pub struct CelluleBuilder {
 /// An embedded service. Stop with [Self::shutdown] before closing its
 /// execution domain. Dropping the handle signals stop without a receipt.
 pub struct Cellule {
+    group: Option<Arc<group::Installed>>,
     directory: Arc<ServiceDirectory>,
     ready: watch::Sender<bool>,
     stop: watch::Sender<bool>,
     owner: asyncrt::TaskHandle<Result<()>>,
+    #[cfg(not(cellule_internal_tests))]
+    control: Option<workload::Control>,
 }
 
 impl Cellule {
@@ -101,6 +142,7 @@ impl Cellule {
             bind: None,
             advertise: None,
             dependencies: Vec::new(),
+            required: Vec::new(),
             concurrency: NonZeroU16::new(32).expect("positive service limit"),
             drain: Duration::from_secs(5),
         }
@@ -125,6 +167,22 @@ impl Cellule {
         self.ready
             .send(ready)
             .map_err(|_| anyhow::anyhow!("service is closed"))
+    }
+
+    /// Change a single instance publication and drain its admitted handlers
+    /// when disabling it. Peer discovery and sibling readiness are unaffected.
+    pub async fn set_instance_ready(&self, id: &str, ready: bool) -> Result<()> {
+        #[cfg(not(cellule_internal_tests))]
+        if let Some(control) = &self.control {
+            return control.set(id, ready).await;
+        }
+        let group = self
+            .group
+            .as_ref()
+            .context("service has no instance group")?;
+        group
+            .ready(self.boot().context("service boot unavailable")?, id, ready)
+            .await
     }
 
     /// Wait for an unexpected listener exit without consuming the join result.
@@ -175,6 +233,32 @@ impl CelluleBuilder {
         self
     }
 
+    /// Declare a generated dependency by name. Platform policy supplies
+    /// credentials, independently of the durability of the local cells.
+    pub fn requires<T: ServiceApi>(mut self, label: impl Into<String>) -> Self {
+        self.required.push((label.into(), |namespace, label| {
+            Ok(Required {
+                name: Service::<T>::name(namespace, label)?,
+                capability: capability::<T>(&*T::contract()?),
+            })
+        }));
+        self
+    }
+
+    fn requirements(&self) -> Result<BTreeMap<String, Required>> {
+        let mut result = BTreeMap::new();
+        for (label, resolve) in &self.required {
+            ensure!(
+                result.len() < 256
+                    && result
+                        .insert(label.clone(), resolve(&self.namespace, label)?)
+                        .is_none(),
+                "duplicate or excessive dependency"
+            );
+        }
+        Ok(result)
+    }
+
     /// Declare an outbound capability. All requests for this dependency share
     /// the same dial budget and candidate cursor, including calls from handlers.
     pub fn dependency<T: ServiceApi>(
@@ -188,6 +272,51 @@ impl CelluleBuilder {
                 directory.declare::<T>(catalog, namespace, &name, credentials, maximum)
             }));
         self
+    }
+
+    /// Declare a dependency served by a provisioned managed instance group.
+    pub fn group_dependency<T: ServiceApi>(
+        mut self,
+        name: impl Into<String>,
+        credentials: FleetServiceCredentials,
+        manifest: ServiceManifest,
+    ) -> Self {
+        let name = name.into();
+        self.dependencies
+            .push(Box::new(move |directory, catalog, namespace, limit| {
+                let selection = manifest.selection::<T>(catalog, namespace, &name)?;
+                directory.declare::<T>(catalog, namespace, &name, credentials.clone(), limit)?;
+                let dependency = directory
+                    .dependencies
+                    .get_mut(&name)
+                    .context("missing group dependency")?;
+                dependency.resolver = Route::Catalog(
+                    FleetNamedService::new(
+                        catalog,
+                        FleetServiceName::group(manifest.capability_digest()),
+                        credentials,
+                        limit,
+                    ),
+                    Some(selection),
+                );
+                Ok(())
+            }));
+        self
+    }
+
+    /// Enroll all declared instances under one authorized discovery boot.
+    pub async fn start_group(self, services: ServiceGroup) -> Result<Cellule> {
+        let digest = services.manifest().capability_digest();
+        let catalog = match &self.fleet.source {
+            Source::Catalog(managed) => &managed.catalog,
+            #[cfg(not(cellule_internal_tests))]
+            Source::Workload(_) => {
+                let routes = services.routes(&self.namespace)?;
+                return Box::pin(workload::start(self, digest, routes)).await;
+            }
+        };
+        let group = services.install(catalog, &self.namespace, self.concurrency)?;
+        Box::pin(self.start_routes(digest, group.dispatch(), Some(group))).await
     }
 
     /// Attach to an already ready embedded node. New assignments enter its
@@ -205,29 +334,41 @@ impl CelluleBuilder {
         self.start(router).await
     }
 
-    /// Start the journaled enrollment and embedded Foca listener. Wait for
-    /// exact-boot availability and fresh trust before enabling application work.
+    /// Start the platform-selected enrollment and wait for publication.
+    /// The ordinary Fleet instance ID is "default".
     pub async fn start<T: ServiceApi>(self, router: ServiceRouter<T>) -> Result<Cellule> {
-        let Fleet {
+        let name = Service::<T>::identity(&self.namespace, &self.service, &router.contract)?;
+        let digest = name.capability_digest();
+        let router = router.dispatch()?;
+        #[cfg(not(cellule_internal_tests))]
+        if matches!(self.fleet.source, Source::Workload(_)) {
+            let routes = BTreeMap::from([("default".to_owned(), (digest, router))]);
+            return Box::pin(workload::start(self, digest, routes)).await;
+        }
+        Box::pin(self.start_routes(digest, router, None)).await
+    }
+
+    async fn start_routes(
+        self,
+        digest: [u8; 32],
+        router: Dispatch,
+        group: Option<Arc<group::Installed>>,
+    ) -> Result<Cellule> {
+        let required = self.requirements()?;
+        let Managed {
             catalog,
             enrollment,
             directory,
             gossip,
             issue,
-        } = self.fleet;
-        let name = Service::<T>::identity(&self.namespace, &self.service, &router.contract)?;
+        } = match self.fleet.source {
+            Source::Catalog(value) => *value,
+            #[cfg(not(cellule_internal_tests))]
+            Source::Workload(_) => anyhow::bail!("expected managed service"),
+        };
         ensure!(
-            name.capability_digest() == enrollment.spec.capability_digest,
+            digest == enrollment.spec.capability_digest,
             "service declaration does not match reservation"
-        );
-        ensure!(
-            !router.methods.is_empty()
-                && router
-                    .contract
-                    .methods()
-                    .filter(|m| belongs::<T>(&m.name))
-                    .all(|m| router.methods.contains_key(&m.name)),
-            "incomplete service method registration"
         );
         let bind = self.bind.context("missing application listener")?;
         let ip = self.advertise.unwrap_or(bind.ip());
@@ -249,78 +390,107 @@ impl CelluleBuilder {
             dependencies: BTreeMap::new(),
             owner,
         };
+        for (label, required) in required {
+            let credentials = self
+                .fleet
+                .client
+                .clone()
+                .context("missing platform client identity")?;
+            dependencies.dependencies.insert(
+                label,
+                Dependency {
+                    resolver: Route::Catalog(
+                        FleetNamedService::new(&catalog, required.name, credentials, limit),
+                        None,
+                    ),
+                    domain: catalog.service_domain(),
+                    capability: required.capability,
+                    calls: Arc::new(Semaphore::new(usize::from(limit.get()))),
+                },
+            );
+        }
         for declare in self.dependencies {
             declare(&mut dependencies, &catalog, &self.namespace, limit)?;
         }
         let dependencies = Arc::new(dependencies);
         let handlers = dependencies.clone();
-        let router = Arc::new(router);
+        let installation = group.clone();
         let (ready, readiness) = watch::channel(false);
         let (stop, stopped) = watch::channel(false);
         let domain = catalog.service_domain();
         let publisher = catalog.clone();
         let ingress = self.ingress;
         let owner = domain.spawn_detached("embedded-service", async move {
-            enrollment
-                .run_supervised(
-                    &publisher,
-                    directory,
-                    move |identity| {
-                        let router = router.clone();
-                        let handlers = handlers.clone();
-                        let readiness = readiness.clone();
-                        let ingress = ingress.clone();
-                        let issue = issue.clone();
-                        async move {
-                            let socket = TcpListener::bind(gossip).await?;
-                            let local = socket.local_addr()?;
-                            let (discovery, tls) = issue(identity, local).await?;
-                            let endpoint = TcpListener::bind(bind).await?;
-                            let address = SocketAddr::new(ip, endpoint.local_addr()?.port());
-                            let application = FleetServiceApplication::new(
-                                endpoint,
-                                tls,
-                                PROTOCOL,
-                                readiness,
-                                limit,
-                                drain,
-                                move |stream| {
-                                    let router = router.clone();
-                                    let handlers = handlers.clone();
-                                    async move {
-                                        match asyncrt::timeout(
-                                            Duration::from_secs(60),
-                                            router.serve(stream, handlers),
-                                        )
-                                        .await
-                                        {
-                                            Ok(Ok(())) => (),
-                                            Ok(Err(_)) => {
-                                                tracing::debug!(event = "service_rpc_failed")
-                                            }
-                                            Err(_) => tracing::warn!(event = "service_rpc_timeout"),
+            Box::pin(enrollment.run_supervised(
+                &publisher,
+                directory,
+                move |identity| {
+                    let installation = installation.clone();
+                    let router = router.clone();
+                    let handlers = handlers.clone();
+                    let readiness = readiness.clone();
+                    let ingress = ingress.clone();
+                    let issue = issue.clone();
+                    async move {
+                        let socket = TcpListener::bind(gossip).await?;
+                        let local = socket.local_addr()?;
+                        let (discovery, tls) = issue(identity, local).await?;
+                        let endpoint = TcpListener::bind(bind).await?;
+                        let address = SocketAddr::new(ip, endpoint.local_addr()?.port());
+                        let application = FleetServiceApplication::new(
+                            endpoint,
+                            tls,
+                            PROTOCOL,
+                            readiness,
+                            limit,
+                            drain,
+                            move |stream| {
+                                let router = router.clone();
+                                let handlers = handlers.clone();
+                                async move {
+                                    match asyncrt::timeout(
+                                        Duration::from_secs(60),
+                                        router(stream, handlers, Box::pin(async { Ok(()) })),
+                                    )
+                                    .await
+                                    {
+                                        Ok(Ok(())) => (),
+                                        Ok(Err(_)) => {
+                                            tracing::debug!(event = "service_rpc_failed")
                                         }
+                                        Err(_) => tracing::warn!(event = "service_rpc_timeout"),
                                     }
-                                },
-                            )?
-                            .advertise_ip(ip)?
-                            .with_ingress(ingress)
-                            .with_shared_reads();
-                            Ok(FleetServiceMaterial {
-                                socket,
-                                discovery,
-                                address,
-                                application: Some(application),
-                            })
-                        }
-                    },
-                    watch::channel(None).1,
-                    report,
-                    stopped,
-                )
-                .await
+                                }
+                            },
+                        )?
+                        .advertise_ip(ip)?
+                        .with_ingress(ingress)
+                        .with_shared_reads();
+                        let application = if let Some(group) = installation {
+                            application.with_install(Box::new(move |endpoint| {
+                                Box::pin(async move { group.publish(endpoint).await })
+                            }))
+                        } else {
+                            application
+                        };
+                        Ok(FleetServiceMaterial {
+                            socket,
+                            discovery,
+                            address,
+                            application: Some(application),
+                        })
+                    }
+                },
+                watch::channel(None).1,
+                report,
+                stopped,
+            ))
+            .await
         })?;
         let app = Cellule {
+            #[cfg(not(cellule_internal_tests))]
+            control: None,
+            group,
             directory: dependencies,
             ready,
             stop,

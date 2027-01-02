@@ -285,6 +285,7 @@ fn dependencies_of(loaded: &LoadedDeployment) -> VecDeque<Dependency> {
     loaded
         .services
         .iter()
+        .filter(|(_, script, _)| !script.starts_with(crate::discovery::bindings::PREFIX))
         .map(|(_, script, _)| Dependency::Service(script.clone()))
         .chain(queues.into_iter().map(Dependency::Queue))
         .collect()
@@ -303,6 +304,9 @@ pub struct GenerationOptions {
 /// the application handle. They are private and reached through
 /// `RuntimeManager`, which hands out this struct only as a snapshot.
 pub struct Generation {
+    pub(crate) fleet_targets: BTreeSet<String>,
+    pub(crate) fleet_services:
+        parking_lot::RwLock<std::sync::Weak<crate::discovery::bindings::Directory>>,
     pub(crate) native_applications: HashMap<String, Arc<dyn crate::application::Application>>,
     event_streams: Vec<(String, crate::application::event_stream::Definition)>,
     event_bindings: Vec<crate::application::event_stream::BindingConfig>,
@@ -636,8 +640,24 @@ impl Generation {
         let mut event_bindings = Vec::new();
         let mut stream_identities = BTreeSet::new();
         let mut stream_names = BTreeSet::new();
+        let mut fleet_targets = BTreeSet::new();
         for deployment in std::iter::once(&graph.primary).chain(&graph.cohosted) {
             let options = &deployment.options;
+            anyhow::ensure!(
+                !deployment
+                    .script_name
+                    .starts_with(crate::discovery::bindings::PREFIX),
+                "reserved Fleet service target"
+            );
+            for (_, target, entry) in &deployment.services {
+                if target.starts_with(crate::discovery::bindings::PREFIX) {
+                    anyhow::ensure!(
+                        entry.is_none(),
+                        "Fleet bindings require the default entrypoint"
+                    );
+                    fleet_targets.insert(target.clone());
+                }
+            }
             let mut occupied = options
                 .bindings
                 .iter()
@@ -900,6 +920,8 @@ impl Generation {
         );
         let source_recovery_pool = crate::runtime::cell_pool(source_recovery.clone());
         Ok(Generation {
+            fleet_targets,
+            fleet_services: Default::default(),
             native_applications,
             source_recovery,
             source_recovery_pool,

@@ -22,8 +22,8 @@ host.foca = Some(RaftFocaOptions::new(bind, advertise, roots, chain, key)?);
 ```
 
 Use private addresses, DER roots and a distinct dual-role leaf for each enrolled name.
-[TLS](../../../crates/cellule/durability/raft/discovery/tls.rs) carries one request and at most one reply. A receipt alone proves transport delivery only.
-The [owner](../../../crates/cellule/durability/raft/discovery/service.rs) samples authorized peers. Omit `foca` for targeted reads alone. Reserve control headroom for other services.
+[TLS](../../../crates/cellule/discovery/tls.rs) carries one request and at most one reply. A receipt alone proves transport delivery only.
+The [owner](../../../crates/cellule/discovery/runtime.rs) samples authorized peers. Omit `foca` for targeted reads alone. Reserve control headroom for other services.
 
 ```mermaid
 flowchart LR
@@ -143,7 +143,7 @@ Do not hold locks across awaits.
 
 | Callback | Responsibility |
 | --- | --- |
-| `send_to` | Return a [matching reply](../../../crates/cellule/durability/raft/discovery/exchange.rs) on the caller's connection. Dial other verified peers within budget. Cancel changed destinations |
+| `send_to` | Return a [matching reply](../../../crates/cellule/discovery/exchange.rs) on the caller's connection. Dial other verified peers within budget. Cancel changed destinations |
 | `submit_after` | Schedule every timer against the domain monotonic clock. Retain the instance generation and order overdue events using Foca's timer ordering |
 | `notify` | Copy needed fields into owned observations. Never apply a membership change from this callback |
 

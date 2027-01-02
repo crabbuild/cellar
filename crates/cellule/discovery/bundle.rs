@@ -27,7 +27,7 @@ fn canonical(roots: Roots) -> anyhow::Result<BTreeMap<[u8; 32], CertificateDer<'
     Ok(unique)
 }
 
-pub(super) fn fingerprint(roots: &[CertificateDer<'static>]) -> anyhow::Result<[u8; 32]> {
+pub(crate) fn fingerprint(roots: &[CertificateDer<'static>]) -> anyhow::Result<[u8; 32]> {
     let mut digest = Sha256::new();
     digest.update(b"cellule-foca-trust-1\0");
     for certificate in canonical(roots.to_vec())?.into_keys() {
@@ -40,8 +40,8 @@ pub(super) fn fingerprint(roots: &[CertificateDer<'static>]) -> anyhow::Result<[
 /// same sets. Ordering within a set does not affect its identity.
 #[derive(Clone)]
 pub struct RaftFocaTrustChange {
-    pub(super) overlap: Roots,
-    pub(super) next: Roots,
+    pub(crate) overlap: Roots,
+    pub(crate) next: Roots,
     pub(crate) from: [u8; 32],
     pub(crate) both: [u8; 32],
     pub(crate) to: [u8; 32],

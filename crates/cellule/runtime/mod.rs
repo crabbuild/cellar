@@ -1249,6 +1249,15 @@ impl RuntimeManager {
     /// comes from the deployment graph the caller was built with. An absent
     /// nonzero generation refuses before Worker admission.
     pub async fn fetch_service(&self, call: ServiceFetch) -> anyhow::Result<HttpResponse> {
+        if call.script.starts_with(crate::discovery::bindings::PREFIX) {
+            let generation = self.service_generation(call.generation)?;
+            let services = generation
+                .fleet_services
+                .read()
+                .upgrade()
+                .ok_or(crate::discovery::bindings::FleetBindingError::Unavailable)?;
+            return services.fetch(call).await;
+        }
         let ServiceFetch {
             generation,
             script,
@@ -1305,6 +1314,19 @@ impl RuntimeManager {
                 }
                 Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
             }
+        }
+        if script.starts_with(crate::discovery::bindings::PREFIX) {
+            anyhow::ensure!(
+                generation != 0 && entrypoint == "default" && props.is_empty(),
+                crate::discovery::bindings::FleetBindingError::Invalid
+            );
+            let generation = self.service_generation(generation)?;
+            let services = generation
+                .fleet_services
+                .read()
+                .upgrade()
+                .ok_or(crate::discovery::bindings::FleetBindingError::Unavailable)?;
+            return services.rpc(script, operation, cancel).await;
         }
         let generation = self.service_generation(generation)?;
         let pool = generation

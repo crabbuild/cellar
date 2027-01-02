@@ -46,8 +46,19 @@ impl Cut {
 }
 
 impl service::Publication for Cut {
-    fn catalog_cut(&self) -> Option<&crate::raft::fleet_catalog::FleetTrustSnapshot> {
-        None
+    // Local lease and certificate checks precede publication. Managed
+    // probe hints have no authority in the lease directory.
+    fn revoked(&self, _: [u8; 32]) -> bool {
+        false
+    }
+
+    fn allows_hint(&self, local: Peer, peer: Peer) -> bool {
+        // Both are lease participants. The queue only schedules lease reads.
+        local.service_only && peer.service_only
+    }
+
+    fn large_at_start(&self, _: bool) -> bool {
+        true
     }
 
     fn routes(&self, _: u16) -> Result<service::Routes> {

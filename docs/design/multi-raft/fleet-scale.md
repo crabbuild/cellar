@@ -56,7 +56,7 @@ and gossip traffic by the number of local replica seats.
 | Raft transport | Assigned voters, learners, joint configurations and requested routes | Attachment, verified endpoint change or route demand |
 | Placement | Exact group and boot evidence for a proposed change | An authorized planning operation, independent of Foca liveness |
 
-At startup the [adapter](../../../crates/cellule/durability/raft/discovery/service.rs)
+At startup the [adapter](../../../crates/cellule/durability/raft/discovery/managed.rs)
 selects three-second probes above 64 local participants or 64 reservations
 per partition on average. Otherwise probes run every second until restart.
 Reservations influence scheduling only. At 1,000 connected large-profile

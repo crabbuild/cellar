@@ -39,6 +39,7 @@ pub use tokio_select::__asyncrt_select_support;
 pub mod actor;
 #[path = "application/mod.rs"]
 pub mod application;
+mod discovery;
 pub mod sdk;
 #[cfg(all(test, cellule_internal_tests))]
 mod conformance_core_loop_tests {

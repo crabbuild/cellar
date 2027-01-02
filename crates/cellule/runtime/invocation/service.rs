@@ -58,25 +58,28 @@ pub(crate) async fn fetch(
     gate: EgressGate,
     request: SvcCallReq,
     receive: oneshot::Receiver<anyhow::Result<HttpResponse>>,
-) -> Result<HttpResponse, String> {
-    gated_channel_send(gate, &SVC_CALL_TX, request, "no service binding channel").await?;
+) -> anyhow::Result<HttpResponse> {
+    gated_channel_send(gate, &SVC_CALL_TX, request, "no service binding channel")
+        .await
+        .map_err(anyhow::Error::msg)?;
     receive
         .await
-        .map_err(|error| format!("service dropped: {error}"))?
-        .map_err(|error| error.to_string())
+        .map_err(|error| anyhow::anyhow!("service dropped: {error}"))?
 }
 
 pub(crate) async fn rpc(
     gate: EgressGate,
     mut request: SvcRpcReq,
     receive: oneshot::Receiver<anyhow::Result<Vec<u8>>>,
-) -> Result<Vec<u8>, String> {
+) -> anyhow::Result<Vec<u8>> {
     let (_, cancel, mut cancellation) = crate::host_channels::begin_call_cancellation();
     request.cancel = Some(cancel);
-    gated_channel_send(gate, &SVC_RPC_TX, request, "no service binding channel").await?;
+    gated_channel_send(gate, &SVC_RPC_TX, request, "no service binding channel")
+        .await
+        .map_err(anyhow::Error::msg)?;
     let result = receive
         .await
-        .map_err(|error| format!("service dropped: {error}"))?;
+        .map_err(|error| anyhow::anyhow!("service dropped: {error}"))?;
     cancellation.disarm();
-    result.map_err(|error| error.to_string())
+    result
 }

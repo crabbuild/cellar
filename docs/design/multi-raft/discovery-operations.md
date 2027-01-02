@@ -6,7 +6,7 @@ Purpose: Keep discovery responsive during restarts, overload and credential chan
 
 Status: **Proposed** · [Foca adapter](gossip-discovery.md) · [Quorum operations](quorum-operations.md)
 
-When [Foca](../../../crates/cellule/durability/raft/discovery/service.rs) becomes defunct or trust expires, targeted resolution continues.
+When [Foca](../../../crates/cellule/discovery/runtime.rs) becomes defunct or trust expires, targeted resolution continues.
 The [managed supervisor](../../../crates/cellule/durability/raft/discovery/supervisor.rs) requests a signed successor. [Service listeners](service-listeners.md) renew their gossip generation within the existing boot.
 Changing the address or boot key requires a managed restart. The platform supplies certificates and Cellule orders installation.
 
@@ -52,7 +52,7 @@ Delayed messages cannot undo this change. Boot 8 supersedes both generations.
    Wait for `Active` and a successful authenticated exchange before reporting recovery.
 
 Compare generations only within an exact authorized boot. Reject old packet
-sources, destinations and relay targets. The [codec](../../../crates/cellule/durability/raft/discovery/codec.rs)
+sources, destinations and relay targets. The [codec](../../../crates/cellule/discovery/codec.rs)
 strips stale updates from authenticated replies using the current boot and one
 previously verified identity per node. Retired identities can only discard a
 rumor. Unknown or newer generations still require catalog verification.

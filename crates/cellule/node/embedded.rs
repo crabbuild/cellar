@@ -403,6 +403,7 @@ pub struct Node {
     raft_auth: Arc<PeerAuth>,
     fleet_bucket: Option<Bucket>,
     lease_listener: Option<LeaseListener>,
+    fleet_services: Option<crate::discovery::bindings::Host>,
     app: AppHandle,
     info: NodeInfo,
     command: mpsc::UnboundedSender<ShutdownMode>,
@@ -815,6 +816,7 @@ impl Node {
             raft_auth,
             fleet_bucket,
             lease_listener: None,
+            fleet_services: None,
             app,
             info,
             command,
@@ -880,6 +882,80 @@ impl Node {
     /// verified service assignments. The SDK never gives the actor to a handler.
     pub(crate) fn service_ingress(&self) -> Arc<dyn crate::raft::discovery::ServiceIngress> {
         Arc::new(self.app.clone())
+    }
+
+    /// Enroll this deployment's application services using its existing
+    /// ordinary Fleet lease. Caller grants are scoped to this generation.
+    /// Passing None stops admission and joins the shared listener.
+    pub async fn set_fleet_services(
+        &mut self,
+        config: Option<crate::sdk::FleetServiceBindings>,
+    ) -> anyhow::Result<()> {
+        let bucket = self
+            .fleet_bucket
+            .clone()
+            .context("Fleet services require a Fleet bucket")?;
+        if let Some(host) = &mut self.fleet_services {
+            self.domain.run(host.stop()).await??;
+            self.fleet_services = None;
+        }
+        if let Some(config) = config {
+            let start = crate::discovery::bindings::Host::start(bucket, self.app.clone(), config);
+            self.fleet_services = Some(
+                self.domain
+                    .run(async {
+                        crate::asyncrt::timeout(Duration::from_secs(15), Box::pin(start)).await?
+                    })
+                    .await??,
+            );
+        }
+        Ok(())
+    }
+
+    pub(crate) fn service_host(&self) -> anyhow::Result<&crate::discovery::bindings::Host> {
+        self.fleet_services
+            .as_ref()
+            .context("Fleet services are disabled")
+    }
+
+    /// Bind a generated Protobuf client using a host-declared Fleet import.
+    /// The client expires with this installation or deployment.
+    pub fn fleet_service<T: crate::sdk::ServiceApi>(&self, label: &str) -> anyhow::Result<T> {
+        let host = self
+            .fleet_services
+            .as_ref()
+            .context("Fleet services are disabled")?;
+        Ok(T::bind(host.services.service(label)?))
+    }
+
+    /// Observe a bounded snapshot of one generated service import.
+    pub fn watch_fleet_service<T: crate::sdk::ServiceApi>(
+        &self,
+        label: &str,
+    ) -> anyhow::Result<crate::sdk::ServiceInstanceWatch> {
+        let host = self
+            .fleet_services
+            .as_ref()
+            .context("Fleet services are disabled")?;
+        Ok(host.services.watch_instances::<T>(label)?)
+    }
+
+    /// Withdraw and drain one instance, or publish it with a fresh nonce.
+    /// Other instances remain available on the same listener.
+    pub async fn set_service_ready(&mut self, instance: &str, ready: bool) -> anyhow::Result<()> {
+        let host = self
+            .fleet_services
+            .as_ref()
+            .context("Fleet services are disabled")?;
+        self.domain
+            .run(async {
+                crate::asyncrt::timeout(
+                    Duration::from_secs(10),
+                    Box::pin(host.ready(instance, ready)),
+                )
+                .await?
+            })
+            .await?
     }
 
     fn install_lease_discovery(
@@ -1051,7 +1127,8 @@ impl Node {
         let node = self.info.node.clone();
         let region = runtime.region.to_string();
         let max_age_ms = duration_ms("generation maximum age", self.generation_max_age)?;
-        self.domain
+        let id = self
+            .domain
             .run(async move {
                 let id = runtime.next_generation_id();
                 let generation = build_generation(
@@ -1071,9 +1148,19 @@ impl Node {
                     eager_classes: adopted.reserved_classes(),
                 })?;
                 spawn_cron_arm(app);
-                Ok(adopted.id())
+                Ok::<_, anyhow::Error>(adopted.id())
             })
-            .await?
+            .await??;
+        self.retire_fleet_services().await;
+        Ok(id)
+    }
+
+    async fn retire_fleet_services(&mut self) {
+        if self.fleet_services.is_some() {
+            if let Err(error) = self.set_fleet_services(None).await {
+                tracing::warn!(%error,"Fleet service retirement unconfirmed");
+            }
+        }
     }
 
     /// Supervise until the application requests a stop or the node returns a
@@ -1099,6 +1186,7 @@ impl Node {
     /// Stop admitting work, request the bounded production drain, then close
     /// and join all remaining domain-owned work without stopping either executor.
     pub async fn shutdown(mut self, mode: ShutdownMode) -> anyhow::Result<NodeOutcome> {
+        self.retire_fleet_services().await;
         let _ = self.command.send(mode);
         self.finished().await
     }

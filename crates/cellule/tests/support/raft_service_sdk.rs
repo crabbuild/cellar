@@ -14,6 +14,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 #[allow(dead_code)]
 #[path = "../../../../tools/rpc/fixtures/discovery-generated/rust/commerce.v1.rs"]
 mod generated;
+#[path = "raft_service_load.rs"]
+mod load;
 #[path = "raft_service_node.rs"]
 mod node;
 use generated::{
@@ -62,14 +64,24 @@ impl Platform {
     }
 
     async fn builder(&self, f: &Fixture, id: u8, label: &str) -> Result<CelluleBuilder> {
+        let digest = Service::<InventoryService>::name("commerce", label)?.capability_digest();
+        self.with_digest(f, id, label, digest).await
+    }
+
+    async fn with_digest(
+        &self,
+        f: &Fixture,
+        id: u8,
+        label: &str,
+        digest: [u8; 32],
+    ) -> Result<CelluleBuilder> {
         let spec = FleetNodeSpec {
             node: NodeId::new([id; 16])?,
             disk: DiskLineage::new([id + 10; 16])?,
             physical_host: IncarnationId::new([id + 20; 16])?,
             label: format!("service-{id}"),
             server_name: "localhost".into(),
-            capability_digest: Service::<InventoryService>::name("commerce", label)?
-                .capability_digest(),
+            capability_digest: digest,
             storage_instance: None,
         };
         let enrollment = FleetServiceEnrollment {
@@ -105,10 +117,12 @@ impl Platform {
                 }
             },
         )?;
-        Ok(Cellule::builder(fleet)
-            .namespace("commerce")
-            .service(label)
-            .listen("127.0.0.1:0".parse()?))
+        Ok(
+            Cellule::builder(fleet.with_client_credentials(self.caller.clone())?)
+                .namespace("commerce")
+                .service(label)
+                .listen("127.0.0.1:0".parse()?),
+        )
     }
 
     fn handler(&self, name: &'static str) -> Arc<Inventory> {
@@ -124,7 +138,7 @@ impl Platform {
         self.builder(f, 1, "orders")
             .await?
             .concurrency(NonZeroU16::MIN)
-            .dependency::<InventoryService>("inventory", self.caller.clone())
+            .requires::<InventoryService>("inventory")
             .start(InventoryRegistration::service(self.handler("orders"))?)
             .await
     }
@@ -369,6 +383,94 @@ async fn invalid_declarations_leave_no_registration() -> Result<()> {
     .is_err());
     let cut = f.catalog.read(TIMEOUT).await?;
     ensure!(cut.discovery_service_count() == 0 && cut.node_reservation_count() == 0);
+    f.close().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn managed_instances_share_one_boot_and_publish_independently() -> Result<()> {
+    use cellule::sdk::{ServiceGroup, ServiceManifest};
+    let f = Fixture::new().await?;
+    let hosts = Platform::new()?;
+    let router = |name| InventoryRegistration::service(hosts.handler(name));
+    let group = ServiceGroup::new("commerce")
+        .instance("inventory", "blue", router("blue")?)?
+        .instance("inventory", "green", router("green")?)?
+        .instance("backup", "cold", router("cold")?)?;
+    let manifest = ServiceManifest::new("commerce")
+        .instance::<InventoryService>("backup", "cold")?
+        .instance::<InventoryService>("inventory", "green")?
+        .instance::<InventoryService>("inventory", "blue")?;
+    let digest = manifest.capability_digest();
+    ensure!(group.manifest().capability_digest() == digest);
+    let invalid = ServiceGroup::new("commerce").instance("inventory", "red", router("red")?)?;
+    ensure!(Box::pin(
+        hosts
+            .with_digest(&f, 2, "workers", digest)
+            .await?
+            .start_group(invalid)
+    )
+    .await
+    .is_err());
+    let workers = Box::pin(
+        hosts
+            .with_digest(&f, 2, "workers", digest)
+            .await?
+            .start_group(group),
+    )
+    .await?;
+    let caller = Box::pin(
+        hosts
+            .builder(&f, 1, "orders")
+            .await?
+            .group_dependency::<InventoryService>(
+                "inventory",
+                hosts.caller.clone(),
+                manifest.clone(),
+            )
+            .group_dependency::<InventoryService>("backup", hosts.caller.clone(), manifest)
+            .start(router("orders")?),
+    )
+    .await?;
+    let inventory = caller.service::<InventoryService>("inventory")?;
+    let backup = caller.service::<InventoryService>("backup")?;
+    let mut watch = caller
+        .discovery()
+        .watch_instances::<InventoryService>("inventory")?;
+    ensure!(watch.refresh(TIMEOUT).await?.unwrap().len() == 2);
+    ensure!(watch.refresh(TIMEOUT).await?.is_none());
+    let boot = workers.boot().unwrap();
+    let cut = f.catalog.read(TIMEOUT).await?;
+    ensure!(cut.discovery_service_count() == 2);
+    ensure!(inventory.reserve(order("first")).await?.instance == "blue");
+    ensure!(inventory.reserve(order("second")).await?.instance == "green");
+    workers.set_instance_ready("blue", false).await?;
+    ensure!(watch.refresh(TIMEOUT).await?.unwrap().len() == 1);
+    ensure!(inventory.reserve(order("third")).await?.instance == "green");
+    workers.set_instance_ready("green", false).await?;
+    ensure!(
+        inventory
+            .reserve(order("stopped"))
+            .await
+            .unwrap_err()
+            .outcome()
+            == EffectOutcome::NotCommitted
+    );
+    ensure!(backup.reserve(order("fourth")).await?.instance == "cold");
+    workers.set_instance_ready("blue", true).await?;
+    ensure!(inventory.reserve(order("fifth")).await?.instance == "blue");
+    ensure!(workers.boot().unwrap().boot == boot.boot);
+    ensure!(f.catalog.read(TIMEOUT).await?.revision() == cut.revision());
+    workers.shutdown().await?;
+    ensure!(
+        backup
+            .reserve(order("retired"))
+            .await
+            .unwrap_err()
+            .outcome()
+            == EffectOutcome::NotCommitted
+    );
+    caller.shutdown().await?;
     f.close().await;
     Ok(())
 }

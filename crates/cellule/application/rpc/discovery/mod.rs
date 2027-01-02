@@ -2,8 +2,12 @@
 
 //! Service-only RPC. A service assignment never creates a cell invocation,
 //! a storage role, or a command receipt.
+mod group;
 mod host;
+pub use group::{ServiceGroup, ServiceManifest};
 mod transport;
+mod watch;
+pub use watch::{ServiceInstanceChanges, ServiceInstanceSnapshot, ServiceInstanceWatch};
 
 use super::{Code, Contract, Failure, HandlerFuture, MessageGraph};
 use crate::{
@@ -17,6 +21,8 @@ use crate::{
     },
 };
 pub use host::{Cellule, CelluleBuilder, Fleet};
+#[cfg(not(cellule_internal_tests))]
+pub use host::{WorkloadGrant, WorkloadIdentity};
 use prost::Message;
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, marker::PhantomData, num::NonZeroU16, sync::Arc, time::Duration};
@@ -37,10 +43,25 @@ pub trait ServiceApi: Sized + Send + Sync + 'static {
 
 #[derive(Clone)]
 struct Dependency {
-    resolver: FleetNamedService,
+    resolver: Route,
     capability: [u8; 32],
     domain: asyncrt::DomainToken,
     calls: Arc<Semaphore>,
+}
+
+#[derive(Clone)]
+enum Route {
+    Catalog(FleetNamedService, Option<group::Selection>),
+    Lease(LeaseRoute, String),
+}
+
+#[derive(Clone, Default)]
+struct LeaseRoute(Arc<parking_lot::RwLock<std::sync::Weak<crate::discovery::bindings::Directory>>>);
+
+impl LeaseRoute {
+    fn upgrade(&self) -> Option<Arc<crate::discovery::bindings::Directory>> {
+        self.0.read().upgrade()
+    }
 }
 
 /// Scoped dependencies with shared dial, request and selection budgets.
@@ -52,6 +73,40 @@ pub struct ServiceDirectory {
 }
 
 impl ServiceDirectory {
+    pub(crate) fn leased(
+        owner: tokio::sync::watch::Receiver<Option<crate::raft::discovery::FleetServiceBoot>>,
+        directory: &Arc<crate::discovery::bindings::Directory>,
+        routes: BTreeMap<String, (String, [u8; 32])>,
+        limit: usize,
+    ) -> anyhow::Result<Self> {
+        let domain = asyncrt::services()
+            .domain_token()
+            .ok_or_else(|| anyhow::anyhow!("missing service domain"))?;
+        let dependencies = routes
+            .into_iter()
+            .map(|(label, (target, capability))| {
+                (
+                    label,
+                    Dependency {
+                        resolver: Route::Lease(
+                            LeaseRoute(Arc::new(parking_lot::RwLock::new(Arc::downgrade(
+                                directory,
+                            )))),
+                            target,
+                        ),
+                        capability,
+                        domain: domain.clone(),
+                        calls: Arc::new(Semaphore::new(limit)),
+                    },
+                )
+            })
+            .collect();
+        Ok(Self {
+            dependencies,
+            owner,
+        })
+    }
+
     fn declare<T: ServiceApi>(
         &mut self,
         catalog: &FleetCatalog,
@@ -69,7 +124,10 @@ impl ServiceDirectory {
         self.dependencies.insert(
             label.into(),
             Dependency {
-                resolver: FleetNamedService::new(catalog, identity, credentials, limit),
+                resolver: Route::Catalog(
+                    FleetNamedService::new(catalog, identity, credentials, limit),
+                    None,
+                ),
                 capability: capability::<T>(&contract),
                 domain: catalog.service_domain(),
                 calls: Arc::new(Semaphore::new(usize::from(limit.get()))),
@@ -100,7 +158,7 @@ impl ServiceDirectory {
     }
 }
 
-fn capability<T: ServiceApi>(contract: &Contract) -> [u8; 32] {
+pub(crate) fn capability<T: ServiceApi>(contract: &Contract) -> [u8; 32] {
     Sha256::new()
         .chain_update(b"cellule/service-rpc/1\0")
         .chain_update(contract.digest().as_bytes())
@@ -148,13 +206,19 @@ impl<T: ServiceApi> Service<T> {
             .map_err(|_| Failure::refused(Code::InvalidArgument))
     }
 
+    /// Watch managed participant boots. Use ServiceDirectory::watch_instances
+    /// for individual readiness publications, including leased services.
     pub fn watch(&self) -> FleetServiceWatch {
-        let mut watch = self.dependency.resolver.watch();
+        let Route::Catalog(resolver, _) = &self.dependency.resolver else {
+            return FleetServiceWatch::unsupported();
+        };
+        let mut watch = resolver.watch();
         watch.owner = Some(self.owner.clone());
         watch
     }
 
-    /// A single verified connection, before sending any application data.
+    /// A single verified managed connection before sending application data.
+    /// Lease-backed generated calls use the ordinary Fleet transport directly.
     pub async fn connect(
         &self,
         timeout: Duration,
@@ -166,11 +230,16 @@ impl<T: ServiceApi> Service<T> {
         };
         live()?;
         let boot = self.owner.borrow().clone();
-        let connection = self
-            .dependency
-            .resolver
-            .connect_observed(timeout, boot.as_ref())
-            .await?;
+        let Route::Catalog(resolver, selection) = &self.dependency.resolver else {
+            return Err(FleetServiceDialError::IncompatibleProtocol);
+        };
+        // Keep the two authority state machines out of the generated
+        // caller's frame, including the nested execution-domain scopes.
+        let connection = if let Some(selection) = selection {
+            Box::pin(selection.connect(resolver, boot.as_ref(), timeout)).await?
+        } else {
+            Box::pin(resolver.connect_observed(timeout, boot.as_ref())).await?
+        };
         live()?;
         Ok(connection)
     }
@@ -257,5 +326,30 @@ impl<T: ServiceApi> ServiceRouter<T> {
             }),
         );
         Ok(self)
+    }
+}
+
+pub(crate) type Socket = tokio_rustls::server::TlsStream<tokio::net::TcpStream>;
+pub(crate) type Admission<'a> = futures_util::future::BoxFuture<'a, anyhow::Result<()>>;
+pub(crate) type Dispatch = Arc<
+    dyn for<'a> Fn(Socket, Arc<ServiceDirectory>, Admission<'a>) -> Admission<'a> + Send + Sync,
+>;
+
+impl<T: ServiceApi> ServiceRouter<T> {
+    pub(crate) fn dispatch(self) -> anyhow::Result<Dispatch> {
+        anyhow::ensure!(
+            !self.methods.is_empty()
+                && self
+                    .contract
+                    .methods()
+                    .filter(|m| belongs::<T>(&m.name))
+                    .all(|m| self.methods.contains_key(&m.name)),
+            "incomplete service method registration"
+        );
+        let router = Arc::new(self);
+        Ok(Arc::new(move |stream, dependencies, admission| {
+            let router = router.clone();
+            Box::pin(async move { router.serve(stream, dependencies, admission).await })
+        }))
     }
 }

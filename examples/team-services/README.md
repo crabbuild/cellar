@@ -61,6 +61,33 @@ pub fn api() -> Result<Arc<dyn Application>> {
 - The service call stays inside the process. The cell call may travel to the node
   that owns the counter.
 
+[Run the same handlers on separate Fleet nodes](fleet.rs) with the local test host.
+
+```sh
+cargo nextest run --locked -p cellule --test native_node --test-threads=1 \
+  -E 'test(remote_ledger_survives_provider_replacement)'
+```
+
+The API deployment declares `target.binding("LEDGER")` for a
+`FleetServiceTarget` with an agreed namespace, name and contract digest.
+The host uses `Node::set_fleet_services` to import authorized provider
+certificates and export the ledger to authorized callers. Provision distinct
+application TLS credentials per process. Keep the ledger's own HTTP ingress
+private. The binding grants no storage privileges.
+
+The default Worker entrypoint supports fetch and RPC. The
+[HTTP transport](../../crates/cellule/discovery/bindings/body.rs) forwards
+request and response streams in chunks up to 64 KiB. Backpressure comes
+from the consumer. A missing end marker fails the body. The encoded request
+head, response head and Worker RPC frames each have a 1 MiB limit. Shared
+cell calls retain their original checkpoint and receipt limits.
+
+- The caller allows five seconds for the response head. The provider limits
+  the entire assignment to 60 seconds.
+- WebSocket upgrades and custom entrypoints are unsupported.
+- Reconcile lost replies by request ID before retrying. Reinstall grants
+  after adopting a new deployment.
+
 ## Adapt it
 
 | Concern | Change |

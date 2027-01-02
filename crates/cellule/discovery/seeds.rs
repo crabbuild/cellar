@@ -3,42 +3,19 @@
 //! Seed sampling for discovery announcements. Every selection resolves a
 //! peer through the current verified roster.
 use super::{NodeId, Peer, Roster};
-use crate::raft::fleet_catalog::FleetTrustSnapshot;
-use rand::{
-    seq::{IteratorRandom, SliceRandom},
-    Rng,
-};
+use rand::Rng;
 use std::collections::BTreeMap;
 
 /// While targeted-only, keep a small random sample of identities, never
 /// addresses, sockets or a previous catalog. Even if only one peer renewed,
 /// only observers that sampled it will prefer it on simultaneous resume.
 #[derive(Default)]
-pub(super) struct ResumeSeeds(Vec<Peer>);
+pub(crate) struct ResumeSeeds(pub(crate) Vec<Peer>);
 
 impl ResumeSeeds {
-    pub(super) fn capture(
-        cut: &FleetTrustSnapshot,
-        local: NodeId,
-        rng: &mut impl Rng,
-    ) -> anyhow::Result<Self> {
-        let mut sample = cut
-            .discovery_members(cut.partition_of(local))?
-            .filter(|host| host.node() != local)
-            .choose_multiple(rng, 24);
-        sample.shuffle(rng);
-        let peers = sample.into_iter().map(|host| {
-            let (generation, _) = cut
-                .discovery_for(host)
-                .ok_or_else(|| anyhow::anyhow!("missing discovery binding"))?;
-            Peer::from_host(host, generation)
-        });
-        Ok(Self(peers.collect::<anyhow::Result<_>>()?))
-    }
-
     /// One cold round only. An offline rotation can also advance the
     /// generation. Keep the ordinary cursor intact for the next attempt.
-    pub(super) fn targets(self, roster: &Roster) -> Vec<Peer> {
+    pub(crate) fn targets(self, roster: &Roster) -> Vec<Peer> {
         self.0
             .into_iter()
             .filter_map(|old| {
@@ -52,7 +29,7 @@ impl ResumeSeeds {
     }
 
     #[cfg(test)]
-    pub(super) fn sampled(&self) -> &[Peer] {
+    pub(crate) fn sampled(&self) -> &[Peer] {
         &self.0
     }
 }
@@ -61,7 +38,7 @@ impl ResumeSeeds {
 /// missing suffix can hit a different closed listener on *every* turn.
 /// Per-address backoff would therefore allow the entire burst through.
 #[derive(Default)]
-pub(super) struct MissingRetry {
+pub(crate) struct MissingRetry {
     retry_at: u64,
     at_failure: usize,
     peak: usize,
@@ -69,14 +46,14 @@ pub(super) struct MissingRetry {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Round {
+pub(crate) enum Round {
     Ordinary,
     Missing,
     Defer,
 }
 
 impl MissingRetry {
-    pub(super) fn round(&mut self, now: u64, total: usize, connected: usize) -> Round {
+    pub(crate) fn round(&mut self, now: u64, total: usize, connected: usize) -> Round {
         if total <= 64 || connected == 0 || connected + 1 >= total {
             self.reset();
             Round::Ordinary
@@ -91,7 +68,7 @@ impl MissingRetry {
         }
     }
 
-    pub(super) fn failed(&mut self, now: u64, connected: usize, rng: &mut impl Rng) {
+    pub(crate) fn failed(&mut self, now: u64, connected: usize, rng: &mut impl Rng) {
         let delay = if self.retry_at == 0 {
             rng.gen_range(12_000..=15_000)
         } else {
@@ -106,7 +83,7 @@ impl MissingRetry {
     /// During a wave of joins, probing the still-closed suffix rarely
     /// helps. Only new highs in observed membership can defer an attempt.
     /// Neither churn at the same size nor catalog updates buy extra time.
-    pub(super) fn joined(&mut self, now: u64, connected: usize) {
+    pub(crate) fn joined(&mut self, now: u64, connected: usize) {
         if self.retry_at != 0 && connected > self.peak {
             self.peak = connected;
             self.growing_until = now
@@ -115,7 +92,7 @@ impl MissingRetry {
         }
     }
 
-    pub(super) fn reset(&mut self) {
+    pub(crate) fn reset(&mut self) {
         *self = Self::default();
     }
 }
@@ -123,14 +100,14 @@ impl MissingRetry {
 /// Keep connected IDs in the prefix and unobserved IDs in the suffix.
 /// Crossing the boundary costs one swap. A cold start keeps catalog order
 /// so the first three contacts are spread across independent ranks.
-pub(super) struct Seeds {
+pub(crate) struct Seeds {
     ids: Vec<NodeId>,
     rank: BTreeMap<NodeId, usize>,
     connected: usize,
 }
 
 impl Seeds {
-    pub(super) fn new(roster: &Roster, own: Peer, active: impl Iterator<Item = Peer>) -> Self {
+    pub(crate) fn new(roster: &Roster, own: Peer, active: impl Iterator<Item = Peer>) -> Self {
         let ids: Vec<_> = roster
             .keys()
             .copied()
@@ -167,7 +144,7 @@ impl Seeds {
     }
 
     /// Retired notifications cannot suppress a direct attempt to a successor.
-    pub(super) fn observe(&mut self, roster: &Roster, peer: Peer, up: bool) {
+    pub(crate) fn observe(&mut self, roster: &Roster, peer: Peer, up: bool) {
         if roster.get(&peer.node) == Some(&peer) {
             if let Some(&i) = self.rank.get(&peer.node) {
                 self.set_connected(i, up);
@@ -175,7 +152,7 @@ impl Seeds {
         }
     }
 
-    pub(super) fn remove(&mut self, id: NodeId) {
+    pub(crate) fn remove(&mut self, id: NodeId) {
         if let Some(&i) = self.rank.get(&id) {
             self.set_connected(i, false);
             let last = self.ids.len() - 1;
@@ -185,24 +162,24 @@ impl Seeds {
         }
     }
 
-    pub(super) fn insert(&mut self, id: NodeId) {
+    pub(crate) fn insert(&mut self, id: NodeId) {
         self.rank.entry(id).or_insert_with(|| {
             self.ids.push(id);
             self.ids.len() - 1
         });
     }
 
-    pub(super) fn is_connected(&self, id: NodeId) -> bool {
+    pub(crate) fn is_connected(&self, id: NodeId) -> bool {
         self.rank
             .get(&id)
             .is_some_and(|&rank| rank < self.connected)
     }
 
-    pub(super) fn connected(&self) -> &[NodeId] {
+    pub(crate) fn connected(&self) -> &[NodeId] {
         &self.ids[..self.connected]
     }
 
-    pub(super) fn targets(&self, roster: &Roster, cursor: &mut usize) -> Vec<Peer> {
+    pub(crate) fn targets(&self, roster: &Roster, cursor: &mut usize) -> Vec<Peer> {
         let candidates = if self.connected == self.ids.len() {
             &self.ids[..]
         } else {

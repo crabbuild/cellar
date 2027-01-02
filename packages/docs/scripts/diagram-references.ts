@@ -39,7 +39,7 @@ const references: Record<string, Reference> = {
   ],
   "contribute/delivery": [".github/workflows/native-sdk.yml"],
   "design/multi-raft/gossip-discovery": [
-    "crates/cellule/durability/raft/discovery/service.rs",
+    "crates/cellule/discovery/runtime.rs",
   ],
   architecture: ["crates/cellule-logic/lib.rs", "fn begin_cold_route("],
   "architecture/overview": actor,

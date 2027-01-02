@@ -119,47 +119,7 @@ impl RaftDiscoveryConnectionFailures {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-pub(super) enum Renewal {
-    Resume,
-    Rotation,
-    Rollout,
-    Defunct,
-    TrustExpired,
-    TimerCapacity,
-    MembershipCapacity,
-    ServiceFailure,
-}
-
-impl std::fmt::Display for Renewal {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::Resume => "resume",
-            Self::Rotation => "certificate_rotation",
-            Self::Rollout => "trust_rollout",
-            Self::Defunct => "defunct",
-            Self::TrustExpired => "trust_expired",
-            Self::TimerCapacity => "timer_capacity",
-            Self::MembershipCapacity => "membership_capacity",
-            Self::ServiceFailure => "service_failure",
-        })
-    }
-}
-
-impl std::error::Error for Renewal {}
-
-pub(super) enum Direction {
-    Inbound,
-    Outbound,
-    OutboundMissing,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Feed {
-    Ordinary,
-    Supplemental,
-    Missing,
-}
+pub(super) use crate::discovery::observer::{Direction, Feed, Renewal};
 
 // The host and the recovery controller may have different monotonic origins.
 // Always age trust and exchange timestamps on the recording host's clock.
@@ -450,22 +410,6 @@ impl Monitor {
         }
     }
 
-    pub(super) fn propose_refresh(&self) -> bool {
-        let mut s = self.0.lock();
-        s.proposed = s.proposed.saturating_add(1);
-        if s.mode == RaftDiscoveryMode::Active {
-            return true;
-        }
-        s.suppressed = s.suppressed.saturating_add(1);
-        false
-    }
-
-    pub(super) fn up(&self, peer: Peer) {
-        let mut s = self.0.lock();
-        s.suspects.remove(&peer.node);
-        s.observed.insert(peer.node, peer);
-    }
-
     /// A fresh observation may change the order of a bounded fallback list.
     /// Never add, remove or authorize an assignment from the local roster.
     pub(super) fn prefer_observed(&self, candidates: &mut [(NodeId, ProposalId)]) {
@@ -513,16 +457,6 @@ impl Monitor {
         let state = self.0.lock();
         let (peer, _) = state.incoming?;
         (state.observed.get(&peer.node) == Some(&peer)).then_some(peer)
-    }
-
-    pub(super) fn down(&self, peer: Peer) {
-        let mut s = self.0.lock();
-        if s.observed.get(&peer.node) == Some(&peer) {
-            s.observed.remove(&peer.node);
-            if !peer.service_only && s.mode == RaftDiscoveryMode::Active && s.suspects.len() < 256 {
-                s.suspects.insert(peer.node, peer);
-            }
-        }
     }
 
     // A rumor selects a direct probe only. Match the current authorized
@@ -585,16 +519,6 @@ impl Monitor {
         self.0.lock().phase == "renewing"
     }
 
-    pub(super) fn accepted(&self, peer: Peer, now: u64) {
-        let mut s = self.0.lock();
-        s.last = Some(now);
-        s.incoming = Some((peer, now));
-    }
-
-    pub(super) fn sent(&self, peer: Peer, now: u64) {
-        self.0.lock().outgoing = Some((peer, now));
-    }
-
     pub(super) fn exchanged(
         &self,
         trust: &crate::raft::fleet_catalog::FleetTrustSnapshot,
@@ -631,29 +555,6 @@ impl Monitor {
         })
     }
 
-    pub(super) fn rejected(&self) {
-        let mut s = self.0.lock();
-        s.rejected = s.rejected.saturating_add(1);
-    }
-
-    pub(super) fn failed(&self, direction: Direction, timeout: bool) {
-        let mut s = self.0.lock();
-        if matches!(direction, Direction::OutboundMissing) {
-            s.missing_failures = s.missing_failures.saturating_add(1);
-        }
-        let count = match (direction, timeout) {
-            (Direction::Inbound, false) => &mut s.failures.inbound_errors,
-            (Direction::Inbound, true) => &mut s.failures.inbound_timeouts,
-            (Direction::Outbound | Direction::OutboundMissing, false) => {
-                &mut s.failures.outbound_errors
-            }
-            (Direction::Outbound | Direction::OutboundMissing, true) => {
-                &mut s.failures.outbound_timeouts
-            }
-        };
-        *count = count.saturating_add(1);
-    }
-
     #[cfg(test)]
     pub(super) fn failures(&self) -> RaftDiscoveryConnectionFailures {
         self.0.lock().failures
@@ -665,51 +566,9 @@ impl Monitor {
         (s.missing_requests, s.missing_failures, s.missing_deferred)
     }
 
-    pub(super) fn dropped(&self) {
-        let mut s = self.0.lock();
-        s.dropped = s.dropped.saturating_add(1);
-    }
-
-    pub(super) fn feed_request(&self, feed: Feed) {
-        let mut s = self.0.lock();
-        s.feed_requests = s.feed_requests.saturating_add(1);
-        match feed {
-            Feed::Ordinary => (),
-            Feed::Supplemental => s.renewal_samples = s.renewal_samples.saturating_add(1),
-            Feed::Missing => s.missing_requests = s.missing_requests.saturating_add(1),
-        }
-    }
-
-    pub(super) fn missing_deferred(&self) {
-        let mut s = self.0.lock();
-        s.missing_deferred = s.missing_deferred.saturating_add(1);
-    }
-
-    pub(super) fn accepted_reply(&self, message: &foca::Message<Peer>) {
-        if matches!(message, foca::Message::Feed) {
-            let mut s = self.0.lock();
-            s.feed_replies = s.feed_replies.saturating_add(1);
-        }
-        #[cfg(test)]
-        if matches!(message, foca::Message::Ack(_)) {
-            let mut s = self.0.lock();
-            s.probe_replies = s.probe_replies.saturating_add(1);
-        }
-        #[cfg(test)]
-        if matches!(message, foca::Message::Gossip) {
-            let mut s = self.0.lock();
-            s.suspicion_replies = s.suspicion_replies.saturating_add(1);
-        }
-    }
-
     #[cfg(test)]
     pub(super) fn lose_next_loopback_ack(&self) {
         self.0.lock().drop_ack = true;
-    }
-
-    #[cfg(test)]
-    pub(super) fn drop_loopback_ack(&self) -> bool {
-        std::mem::take(&mut self.0.lock().drop_ack)
     }
 
     #[cfg(test)]
@@ -721,10 +580,6 @@ impl Monitor {
     #[cfg(test)]
     pub(super) fn loopback_probe_replies(&self) -> u64 {
         self.0.lock().probe_replies
-    }
-
-    pub(super) fn backoff(&self, reason: Option<&'static str>) {
-        self.0.lock().backoff_reason = reason;
     }
 
     pub(crate) fn page(
@@ -939,5 +794,116 @@ impl RaftDiscoveryPage {
         } else {
             "Discovery has recent traffic. Verify quorum separately for each group."
         }
+    }
+}
+
+impl crate::discovery::observer::Observer for Monitor {
+    fn phase(&self, phase: &'static str) {
+        Monitor::phase(self, phase);
+    }
+
+    fn propose_refresh(&self) -> bool {
+        let mut s = self.0.lock();
+        s.proposed = s.proposed.saturating_add(1);
+        if s.mode == RaftDiscoveryMode::Active {
+            return true;
+        }
+        s.suppressed = s.suppressed.saturating_add(1);
+        false
+    }
+
+    fn up(&self, peer: Peer) {
+        let mut s = self.0.lock();
+        s.suspects.remove(&peer.node);
+        s.observed.insert(peer.node, peer);
+    }
+
+    fn down(&self, peer: Peer) {
+        let mut s = self.0.lock();
+        if s.observed.get(&peer.node) == Some(&peer) {
+            s.observed.remove(&peer.node);
+            if !peer.service_only && s.mode == RaftDiscoveryMode::Active && s.suspects.len() < 256 {
+                s.suspects.insert(peer.node, peer);
+            }
+        }
+    }
+
+    fn accepted(&self, peer: Peer, now: u64) {
+        let mut s = self.0.lock();
+        s.last = Some(now);
+        s.incoming = Some((peer, now));
+    }
+
+    fn sent(&self, peer: Peer, now: u64) {
+        self.0.lock().outgoing = Some((peer, now));
+    }
+
+    fn rejected(&self) {
+        let mut s = self.0.lock();
+        s.rejected = s.rejected.saturating_add(1);
+    }
+
+    fn failed(&self, direction: Direction, timeout: bool) {
+        let mut s = self.0.lock();
+        if matches!(direction, Direction::OutboundMissing) {
+            s.missing_failures = s.missing_failures.saturating_add(1);
+        }
+        let count = match (direction, timeout) {
+            (Direction::Inbound, false) => &mut s.failures.inbound_errors,
+            (Direction::Inbound, true) => &mut s.failures.inbound_timeouts,
+            (Direction::Outbound | Direction::OutboundMissing, false) => {
+                &mut s.failures.outbound_errors
+            }
+            (Direction::Outbound | Direction::OutboundMissing, true) => {
+                &mut s.failures.outbound_timeouts
+            }
+        };
+        *count = count.saturating_add(1);
+    }
+
+    fn dropped(&self) {
+        let mut s = self.0.lock();
+        s.dropped = s.dropped.saturating_add(1);
+    }
+
+    fn feed_request(&self, feed: Feed) {
+        let mut s = self.0.lock();
+        s.feed_requests = s.feed_requests.saturating_add(1);
+        match feed {
+            Feed::Ordinary => (),
+            Feed::Supplemental => s.renewal_samples = s.renewal_samples.saturating_add(1),
+            Feed::Missing => s.missing_requests = s.missing_requests.saturating_add(1),
+        }
+    }
+
+    fn missing_deferred(&self) {
+        let mut s = self.0.lock();
+        s.missing_deferred = s.missing_deferred.saturating_add(1);
+    }
+
+    fn accepted_reply(&self, message: &foca::Message<Peer>) {
+        if matches!(message, foca::Message::Feed) {
+            let mut s = self.0.lock();
+            s.feed_replies = s.feed_replies.saturating_add(1);
+        }
+        #[cfg(test)]
+        if matches!(message, foca::Message::Ack(_)) {
+            let mut s = self.0.lock();
+            s.probe_replies = s.probe_replies.saturating_add(1);
+        }
+        #[cfg(test)]
+        if matches!(message, foca::Message::Gossip) {
+            let mut s = self.0.lock();
+            s.suspicion_replies = s.suspicion_replies.saturating_add(1);
+        }
+    }
+
+    #[cfg(test)]
+    fn drop_loopback_ack(&self) -> bool {
+        std::mem::take(&mut self.0.lock().drop_ack)
+    }
+
+    fn backoff(&self, reason: Option<&'static str>) {
+        self.0.lock().backoff_reason = reason;
     }
 }

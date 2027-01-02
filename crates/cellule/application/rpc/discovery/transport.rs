@@ -110,15 +110,45 @@ where
                     if remaining == 0 {
                         return Err(Failure::refused(Code::DeadlineExceeded));
                     }
-                    let mut conn = service
-                        .connect(Duration::from_millis(remaining.min(5000)))
-                        .await
-                        .map_err(dial_failure)?;
+                    let timeout = Duration::from_millis(remaining.min(5000));
+                    let mut leased;
+                    let mut managed;
+                    let stream = match &service.dependency.resolver {
+                        Route::Catalog(..) => {
+                            managed = Box::pin(service.connect(timeout))
+                                .await
+                                .map_err(dial_failure)?;
+                            &mut managed.stream
+                        }
+                        Route::Lease(host, target) => {
+                            let directory = host
+                                .upgrade()
+                                .ok_or_else(|| Failure::refused(Code::ContextExpired))?;
+                            leased =
+                                asyncrt::timeout(timeout, Box::pin(directory.assignment(target)))
+                                    .await
+                                    .map_err(|_| Failure::refused(Code::DeadlineExceeded))?
+                                    .map_err(|e| {
+                                        Failure::refused(
+                                            if e.downcast_ref()
+                                                == Some(&crate::sdk::FleetBindingError::Overloaded)
+                                            {
+                                                Code::ResourceExhausted
+                                            } else {
+                                                Code::Unavailable
+                                            },
+                                        )
+                                    })?;
+                            if service.owner.has_changed().is_err() {
+                                return Err(Failure::refused(Code::ContextExpired));
+                            }
+                            &mut leased.stream
+                        }
+                    };
                     if asyncrt::mono_ms() >= end {
                         return Err(Failure::refused(Code::DeadlineExceeded));
                     }
                     submitted = true;
-                    let stream = &mut conn.stream;
                     let lost = |_| Failure::new(Code::Unavailable);
                     stream.write_all(MAGIC).await.map_err(lost)?;
                     stream
@@ -146,7 +176,7 @@ where
                     }
                     Ok(response)
                 };
-                match asyncrt::timeout_at(end, exchange).await {
+                match asyncrt::timeout_at(end, Box::pin(exchange)).await {
                     Ok(result) => result,
                     Err(_) if submitted => Err(Failure::new(Code::DeadlineExceeded)),
                     Err(_) => Err(Failure::refused(Code::DeadlineExceeded)),
@@ -162,6 +192,7 @@ impl<T: ServiceApi> ServiceRouter<T> {
         &self,
         mut stream: tokio_rustls::server::TlsStream<tokio::net::TcpStream>,
         dependencies: Arc<ServiceDirectory>,
+        admission: Admission<'_>,
     ) -> anyhow::Result<()> {
         let leaf = stream
             .get_ref()
@@ -189,6 +220,9 @@ impl<T: ServiceApi> ServiceRouter<T> {
             .ok_or_else(|| Failure::refused(Code::MethodNotFound))?;
         let limits = self.contract.limits();
         let frame = receive(&mut stream, envelope::response_transport_limit(limits)).await?;
+        // Time spent receiving a request must not extend a lease or reopen
+        // a drained instance. Recheck immediately before preparing dispatch.
+        admission.await?;
         let (digest, body) = envelope::decode_envelope(&frame, limits.max_message_bytes)?;
         let mut prepared = Prepared::new(self.contract.clone(), name, digest, body)?;
         let _admission =

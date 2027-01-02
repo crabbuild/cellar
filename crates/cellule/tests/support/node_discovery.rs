@@ -2,6 +2,10 @@
 
 //! Ordinary Fleet nodes, no Raft catalog and no configured peer map.
 use super::*;
+#[path = "node_fleet_bindings.rs"]
+mod fleet_bindings;
+#[path = "../../../../examples/team-services/fleet.rs"]
+mod team_fleet;
 use cellule::raft::hosting::RaftFocaOptions;
 use std::net::SocketAddr;
 use tokio::sync::watch;
