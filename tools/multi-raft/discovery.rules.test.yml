@@ -2,6 +2,48 @@
 rule_files: [discovery.rules.yml]
 evaluation_interval: 15s
 tests:
+  # Service traffic alone cannot retire a managed issuer. Suppress the
+  # alert until all leaves are ready and reset during a disruption.
+  - interval: 15s
+    input_series:
+      - series: 'cellule_raft_discovery_rollout_managed_inbound_recent{instance="mixed"}'
+        values: '0x12 1x15'
+      - series: 'cellule_raft_discovery_rollout_managed_outbound_recent{instance="mixed"}'
+        values: '1x12 0x12 stale'
+      - series: 'cellule_raft_discovery_rollout_leaves_ready{instance="mixed"}'
+        values: '9x3 10x24'
+      - series: 'cellule_raft_discovery_rollout_participants{instance="mixed"}'
+        values: '10x28'
+      - series: 'cellule_raft_discovery_rollout_paused{instance="mixed"}'
+        values: '0x12 1x1 0x13'
+      - series: 'cellule_raft_discovery_trust_fresh{instance="mixed"}'
+        values: '1x28'
+      - series: 'cellule_raft_discovery_targeted_only{instance="mixed"}'
+        values: '0x28'
+      - series: 'cellule_raft_discovery_recent_exchange{instance="mixed"}'
+        values: '1x28'
+    alert_rule_test:
+      - alertname: CelluleDiscoveryRolloutTrafficMissing
+        eval_time: 2m45s
+        exp_alerts: []
+      - alertname: CelluleDiscoveryRolloutTrafficMissing
+        eval_time: 3m
+        exp_alerts:
+          - exp_labels: {instance: mixed, severity: warning}
+            exp_annotations:
+              summary: Check managed listener reachability in both directions before retiring old discovery roots.
+      - alertname: CelluleDiscoveryRolloutTrafficMissing
+        eval_time: 3m15s
+        exp_alerts: []
+      - alertname: CelluleDiscoveryRolloutTrafficMissing
+        eval_time: 5m45s
+        exp_alerts:
+          - exp_labels: {instance: mixed, severity: warning}
+            exp_annotations:
+              summary: Check managed listener reachability in both directions before retiring old discovery roots.
+      - alertname: CelluleDiscoveryRolloutTrafficMissing
+        eval_time: 6m30s
+        exp_alerts: []
   # The observer is receiving packets but missing three local generations.
   # Brief recovery resets the timer. Stale or inactive observers have separate alerts.
   - interval: 15s
@@ -318,6 +360,10 @@ tests:
         values: '0+30x13'
       - series: 'cellule_raft_discovery_missing_deferred_total{job="cellule-raft-discovery",cluster="east",fleet="a",instance="one",zone="1"}'
         values: '0+60x13'
+      # Observer two has no growth count. Preserve the other rates until
+      # it leaves the target inventory and this subset becomes complete.
+      - series: 'cellule_raft_discovery_missing_growth_deferred_total{job="cellule-raft-discovery",cluster="east",fleet="a",instance="one",zone="1"}'
+        values: '0+30x13'
       - series: 'up{job="cellule-raft-discovery",cluster="east",fleet="a",instance="two",zone="2"}'
         values: '1x10 0 1 stale'
       - series: 'cellule_raft_discovery_outbound_errors_total{job="cellule-raft-discovery",cluster="east",fleet="a",instance="two",zone="2"}'
@@ -376,6 +422,7 @@ tests:
           - {labels: 'fleet:cellule_raft_discovery_missing_requests:rate5m{cluster="east",fleet="a"}', value: 3}
           - {labels: 'fleet:cellule_raft_discovery_missing_failures:rate5m{cluster="east",fleet="a"}', value: 1}
           - {labels: 'fleet:cellule_raft_discovery_missing_deferred:rate5m{cluster="east",fleet="a"}', value: 2}
+          - {labels: 'fleet:cellule_raft_discovery_missing_growth_deferred:rate5m{cluster="east",fleet="a"}', value: 1}
   # A quiet observer with the standard scrape interval should publish
   # zero rates. A newly available counter needs a second sample first.
   - interval: 15s
@@ -392,6 +439,8 @@ tests:
         values: '0x20'
       - series: 'cellule_raft_discovery_missing_deferred_total{job="cellule-raft-discovery",fleet="quiet",instance="one"}'
         values: '_x19 0 0'
+      - series: 'cellule_raft_discovery_missing_growth_deferred_total{job="cellule-raft-discovery",fleet="quiet",instance="one"}'
+        values: '_x19 0 0 stale'
     promql_expr_test:
       - expr: '{__name__=~"fleet:cellule_raft_discovery_.*:rate5m"}'
         eval_time: 4m45s
@@ -403,3 +452,7 @@ tests:
           - {labels: 'fleet:cellule_raft_discovery_missing_requests:rate5m{fleet="quiet"}', value: 0}
           - {labels: 'fleet:cellule_raft_discovery_missing_failures:rate5m{fleet="quiet"}', value: 0}
           - {labels: 'fleet:cellule_raft_discovery_missing_deferred:rate5m{fleet="quiet"}', value: 0}
+          - {labels: 'fleet:cellule_raft_discovery_missing_growth_deferred:rate5m{fleet="quiet"}', value: 0}
+      - expr: fleet:cellule_raft_discovery_missing_growth_deferred:rate5m
+        eval_time: 5m15s
+        exp_samples: []

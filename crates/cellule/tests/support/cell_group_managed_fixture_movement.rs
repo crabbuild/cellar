@@ -6,7 +6,7 @@ use super::*;
 use cellule::raft::hosting::{
     FleetCatalogError, FleetMovementExecutionRequest, FleetMovementPhase, FleetMovementRequest,
     FleetResourceAttestation, FleetResourceBounds, FleetResourceRequest, JoiningMember,
-    RaftCellsOperator, RepairPlan,
+    LeadershipTransfer, RaftCellsOperator, RepairPlan,
 };
 
 pub async fn discover(cluster: &ManagedCluster) -> Result<()> {
@@ -426,6 +426,40 @@ pub async fn drain_leader(
     verify_cells(&hosts[leader], seed, 3)
         .await
         .context("replacement drain: verify surviving leader")?;
+    Ok(())
+}
+
+pub async fn transfer_to_replacement(
+    hosts: &[RaftCells],
+    obsolete: usize,
+    history: GroupHistory,
+) -> Result<()> {
+    let members: Vec<_> = (1..=4).filter(|id| *id != obsolete as u64 + 1).collect();
+    let leader = current_leader(hosts, &members, history).await?;
+    let group = RaftCellsOperator::new(&hosts[leader]).group(history)?;
+    let proof = group.quorum_membership(TIMEOUT).await?;
+    let mut voters = proof.configuration().voters.clone();
+    voters.sort_unstable();
+    ensure!(
+        voters == members
+            && proof.configuration().voters_outgoing.is_empty()
+            && proof.configuration().learners.is_empty()
+    );
+    if members[leader] != 4 {
+        let progress = group.replication_status(TIMEOUT).await?;
+        group
+            .transfer_leadership(
+                LeadershipTransfer {
+                    target: MemberId::new(4)?,
+                    expected_term: progress.term,
+                    expected_revision: progress.membership_revision,
+                },
+                TIMEOUT,
+            )
+            .await?;
+    }
+    // Query only the original spare so the outgoing leader cannot satisfy the wait.
+    current_leader(&hosts[2..], &[4], history).await?;
     Ok(())
 }
 

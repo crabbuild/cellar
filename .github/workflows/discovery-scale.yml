@@ -27,6 +27,9 @@ jobs:
       - name: Check test selection and overlapping failure model
         run: |
           python3 -m unittest discover -s tools/multi-raft -p test_discovery_scale.py
+          python3 -m unittest discover -s tools/multi-raft -p test_named_service_evidence.py
+          python3 -m unittest discover -s tools/multi-raft -p test_rejoin_evidence.py
+          python3 -m unittest discover -s tools/multi-raft -p test_full_fleet.py
           python3 -m unittest discover -s tools/multi-raft -p test_daemon_discovery.py
           python3 tools/multi-raft/models/incident.py
       - name: Verify discovery and quorum alerts
@@ -46,9 +49,13 @@ jobs:
           ulimit -Sn 65536
           python3 tools/multi-raft/discovery_scale.py --quorum-loopback 2>&1 \
             | tee "$RUNNER_TEMP/discovery-quorum.log"
+          python3 tools/multi-raft/rejoin_evidence.py \
+            "$RUNNER_TEMP/discovery-quorum.log" "$RUNNER_TEMP/discovery-rejoin.json"
       - uses: actions/upload-artifact@v6
         if: always() && steps.quorum.outcome != 'skipped'
         with:
           name: discovery-quorum-${{ github.sha }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/discovery-quorum.log
+          path: |
+            ${{ runner.temp }}/discovery-quorum.log
+            ${{ runner.temp }}/discovery-rejoin.json
           if-no-files-found: error

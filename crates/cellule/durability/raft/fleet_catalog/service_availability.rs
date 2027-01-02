@@ -146,11 +146,29 @@ pub enum FleetServiceAvailability {
     Expired,
 }
 
+/// Immutable roots from the final cut that verified a service binding.
+/// Keep the name index and caller denials tied to the same observation.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct ServiceAuthority {
+    pub(super) denials: Option<[u8; 32]>,
+    names: Option<[u8; 32]>,
+}
+
+impl From<&Head> for ServiceAuthority {
+    fn from(head: &Head) -> Self {
+        Self {
+            denials: head.discovery_denials,
+            names: head.service_names,
+        }
+    }
+}
+
 /// A targeted observation. It never authorizes a connection by itself.
 #[derive(Clone, Debug)]
 pub struct FleetServiceStatus {
     pub endpoint: FleetServiceEndpoint,
     pub availability: FleetServiceAvailability,
+    pub(super) authority: ServiceAuthority,
     pub(crate) deadline: Option<u64>,
     pub(crate) wall_end: u64,
 }
@@ -168,6 +186,10 @@ pub(super) struct Heartbeat {
 }
 
 impl FleetServiceStatus {
+    pub(crate) fn verifies_name_index(&self, expected: [u8; 32]) -> bool {
+        self.authority.names == Some(expected)
+    }
+
     pub(crate) fn live_deadline(&self) -> Option<u64> {
         self.deadline
             .filter(|&end| asyncrt::mono_ms() < end && (asyncrt::wall_ms() as u64) < self.wall_end)
@@ -177,9 +199,11 @@ impl FleetServiceStatus {
         endpoint: FleetServiceEndpoint,
         receipt: Option<Receipt>,
         start: Sample,
+        authority: ServiceAuthority,
     ) -> Result<Self> {
         let mut status = FleetServiceStatus {
             endpoint,
+            authority,
             availability: FleetServiceAvailability::Unconfirmed,
             deadline: None,
             wall_end: u64::MAX,
@@ -329,7 +353,7 @@ impl FleetCatalog {
         &self,
         id: NodeId,
         purpose: ReadPurpose,
-    ) -> Result<Option<(FleetServiceEndpoint, Option<Receipt>)>> {
+    ) -> Result<Option<(FleetServiceEndpoint, Option<Receipt>, ServiceAuthority)>> {
         let individual = self.inner.service_batches.is_none();
         let initial = if individual {
             self.heartbeat(id).await?
@@ -343,7 +367,7 @@ impl FleetCatalog {
             return Ok(None);
         };
         if individual && endpoint.batch.is_none() {
-            return Ok(Some((endpoint, initial)));
+            return Ok(Some((endpoint, initial, (&cut.head).into())));
         }
         loop {
             let receipt = match endpoint.batch {
@@ -356,7 +380,7 @@ impl FleetCatalog {
                 .service_cut(purpose, &self.inner.heartbeat_io.after)
                 .await?;
             if next.head == cut.head {
-                return Ok(Some((endpoint, receipt)));
+                return Ok(Some((endpoint, receipt, (&next.head).into())));
             }
             if next.revision() <= cut.revision() {
                 return Err(FleetCatalogError::Conflict);
@@ -365,7 +389,7 @@ impl FleetCatalog {
                 return Ok(None);
             };
             if latest.boot == endpoint.boot && latest.batch == endpoint.batch {
-                return Ok(Some((latest, receipt)));
+                return Ok(Some((latest, receipt, (&next.head).into())));
             }
             endpoint = latest;
             cut = next;
@@ -414,10 +438,11 @@ impl FleetCatalog {
     ) -> impl Future<Output = Result<Option<FleetServiceStatus>>> + Send + '_ {
         let read = self.run(timeout, async move {
             let start = sample();
-            let Some((endpoint, receipt)) = self.read_service_state(id, purpose).await? else {
+            let Some((endpoint, receipt, authority)) = self.read_service_state(id, purpose).await?
+            else {
                 return Ok(None);
             };
-            FleetServiceStatus::from_receipt(endpoint, receipt, start).map(Some)
+            FleetServiceStatus::from_receipt(endpoint, receipt, start, authority).map(Some)
         });
         async move {
             self.inner

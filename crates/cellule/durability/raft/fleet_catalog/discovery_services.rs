@@ -306,9 +306,16 @@ impl FleetCatalog {
         let Some(row) = self.service_at(cut, id).await? else {
             return Ok(None);
         };
-        cut.require_discovery_boot(Some(row.ad)).await?;
-        if let Some(pin) = row.application_certificate {
-            cut.require_allowed_leaf(pin).await?;
+        cut.require_discovery_issuer(row.ad)?;
+        if !self
+            .allows_service_leaves(
+                cut.head.discovery_denials,
+                row.ad.certificate,
+                row.application_certificate,
+            )
+            .await?
+        {
+            return Err(FleetCatalogError::Conflict);
         }
         Ok(Some(FleetServiceEndpoint {
             catalog: self.catalog_id()?,

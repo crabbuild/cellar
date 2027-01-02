@@ -46,6 +46,8 @@ impl Cut {
 }
 
 impl service::Publication for Cut {
+    type Rollout = ();
+
     // Local lease and certificate checks precede publication. Managed
     // probe hints have no authority in the lease directory.
     fn revoked(&self, _: [u8; 32]) -> bool {

@@ -225,8 +225,12 @@ impl FleetCatalog {
                     };
                     if let Some(batch) = endpoint.batch {
                         let (proof, observed) = self.granted_receipt(&endpoint, batch).await?;
-                        let mut status =
-                            FleetServiceStatus::from_receipt(endpoint, proof, observed)?;
+                        let mut status = FleetServiceStatus::from_receipt(
+                            endpoint,
+                            proof,
+                            observed,
+                            (&cut.head).into(),
+                        )?;
                         let now = sample();
                         let mono = start
                             .mono
@@ -251,13 +255,13 @@ impl FleetCatalog {
                 // Closed or unarmed, or an individual (unsigned) heartbeat.
                 // Never downgrade a failed grant read to a locally cached answer.
                 let start = sample();
-                let Some((endpoint, receipt)) = self
+                let Some((endpoint, receipt, authority)) = self
                     .read_service_state(node, service_availability::ReadPurpose::Grouped)
                     .await?
                 else {
                     return Ok(None);
                 };
-                FleetServiceStatus::from_receipt(endpoint, receipt, start).map(Some)
+                FleetServiceStatus::from_receipt(endpoint, receipt, start, authority).map(Some)
             }))
             .await
             .map_err(|_| FleetCatalogError::Closed)?

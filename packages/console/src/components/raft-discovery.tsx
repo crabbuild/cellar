@@ -162,11 +162,13 @@ export function RaftDiscoveryPanel({ fleet }: { fleet: string }) {
               {page.renewal_samples} supplemental) · {page.feed_replies}{" "}
               accepted replies
             </p>
-            {page.missing_requests > 0 && (
+            {(page.missing_requests > 0 || page.missing_deferred > 0) && (
               <p className="text-sm text-muted-foreground">
                 Missing peers since startup · {page.missing_requests} direct
                 requests · {page.missing_failures} failed ·{" "}
                 {page.missing_deferred} deferred
+                {page.missing_growth_deferred != null &&
+                  ` (${page.missing_growth_deferred} while membership grew)`}
               </p>
             )}
             {page.backoff_reason && page.fresh && !expired && (
@@ -217,6 +219,19 @@ export function RaftDiscoveryPanel({ fleet }: { fleet: string }) {
                   {page.rollout.leaves_ready} verified new leaves and{" "}
                   {page.rollout.retired} retired old roots.
                 </p>
+                {page.fresh &&
+                  !expired &&
+                  page.rollout.managed_inbound_recent != null &&
+                  page.rollout.managed_outbound_recent != null && (
+                    <p>
+                      Managed traffic in the last 30 seconds · inbound{" "}
+                      {page.rollout.managed_inbound_recent ? "seen" : "missing"}{" "}
+                      · outbound{" "}
+                      {page.rollout.managed_outbound_recent
+                        ? "seen"
+                        : "missing"}
+                    </p>
+                  )}
                 <p className="text-xs break-all text-muted-foreground">
                   Operation {page.rollout.operation_id}
                 </p>

@@ -71,6 +71,18 @@ groups:
         labels: {severity: warning}
         annotations:
           summary: Inspect certificate rollout and repeated discovery restarts.
+      - alert: CelluleDiscoveryRolloutTrafficMissing
+        expr: |
+          (cellule_raft_discovery_rollout_managed_inbound_recent
+            + cellule_raft_discovery_rollout_managed_outbound_recent < 2)
+          and (cellule_raft_discovery_rollout_leaves_ready == cellule_raft_discovery_rollout_participants)
+          and (cellule_raft_discovery_rollout_paused == 0)
+          and (cellule_raft_discovery_trust_fresh == 1)
+          and (cellule_raft_discovery_targeted_only == 0)
+        for: 2m
+        labels: {severity: warning}
+        annotations:
+          summary: Check managed listener reachability in both directions before retiring old discovery roots.
       - alert: CelluleDiscoveryRolloutStalled
         expr: |
           (cellule_raft_discovery_rollout_participants > cellule_raft_discovery_rollout_retired)
@@ -132,6 +144,21 @@ groups:
             rate(cellule_raft_discovery_missing_deferred_total[5m])
             and up{job="cellule-raft-discovery",fleet!=""}
           ) and (fleet:cellule_raft_discovery_retry_coverage:ratio == 1)
+      # During upgrades keep the existing rates available. Report the
+      # growth subset only when every current observer supplies it.
+      - record: fleet:cellule_raft_discovery_missing_growth_deferred:rate5m
+        expr: |
+          sum by (cluster, fleet) (
+            rate(cellule_raft_discovery_missing_growth_deferred_total[5m])
+            and up{job="cellule-raft-discovery",fleet!=""}
+          ) and (fleet:cellule_raft_discovery_retry_coverage:ratio == 1)
+          unless on (cluster, fleet) (
+            up{job="cellule-raft-discovery",fleet!=""}
+            unless (
+              cellule_raft_discovery_missing_growth_deferred_total
+              and rate(cellule_raft_discovery_missing_growth_deferred_total[5m])
+            )
+          )
   - name: cellule-raft-status
     interval: 15s
     rules:

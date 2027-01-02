@@ -33,6 +33,7 @@ import subprocess
 import sys
 import time
 
+import named_service_evidence
 import trial_clock
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -49,6 +50,10 @@ PARTITION_POLICY = (
     "service_registration::sdk::node::lease_shutdown_joins_node_and_reports_admitted_rpc_drain_timeout",
     "service_registration::sdk::node::workload_policy_renews_rejoins_and_fences_stale_clients",
     "service_registration::sdk::node::workload_group_rotates_both_directions_without_reopening_drained_slots",
+    "service_registration::sdk::named::named_calls_share_pages_without_sharing_authority_or_blocking_other_dials",
+    "service_registration::sdk::readers::independent_readers_verify_named_rpc_through_scale_and_fallback",
+    "service_registration::sdk::rotation::caller_source_rejects_foreign_scopes_and_late_issuance",
+    "service_registration::sdk::rotation::caller_rotation_and_revocation_preserve_admitted_work",
     "service_registration::sdk::malformed_frames_backpressure_and_ambiguous_timeout_never_replay",
     "service_registration::sdk::invalid_declarations_leave_no_registration",
     "service_registration::application::named_watch_tracks_publication_and_withdrawal_but_does_not_authorize",
@@ -113,6 +118,8 @@ LIBRARY = (
     "raft::fleet_catalog::service_batches::tests::standby_attempts_respect_holds_and_concurrent_promotions",
     "raft::discovery::service_owner_tests::targeted_service_resume_requires_new_generation_and_preserves_boot",
     "raft::discovery::service_owner_tests::mixed_issuer_progress_waits_for_service_boot_replacement",
+    "raft::discovery::service_owner_tests::issuer_tests::mixed_issuer_rotates_live_managed_and_service_listeners",
+    "raft::discovery::rollout::mixed_rollout_samples_cover_only_managed_neighbors_without_hotspots",
     "raft::fleet_catalog::service_batches::tests::deadline_during_encoding_preserves_old_receipt_and_healthy_neighbors",
     "raft::fleet_catalog::service_batches::tests::shard_overflow_and_cancelled_publishers_do_not_abort_renewals",
     "raft::discovery::listener::tests::renewal_backoff_polls_trust_and_rejects_revocation_before_the_next_write",
@@ -137,6 +144,9 @@ LIBRARY = (
     "raft::coordination_index::tests::batched_reads_share_paths_and_preserve_missing_and_repeated_slots",
     "raft::catalog::range_directory::inventory::tests::inventory_rejects_unrooted_routes_and_missing_births",
     "raft::discovery::tests::cold_join_spreads_across_catalog_and_visits_every_seed",
+    "raft::discovery::tests::late_resume_prefers_one_verified_wave_without_skipping_cold_ranks",
+    "raft::discovery::tests::discovery_generation_budget_releases_only_expired_slots",
+    "raft::discovery::tests::final_resume_feed_repairs_a_single_gap_without_contacting_the_missing_peer",
     "raft::discovery::partition_tests::churn_timing_counts_only_new_automatic_renewals",
     "raft::discovery::tests::seed_selection_covers_large_rosters_and_tracks_changed_generations",
     "raft::discovery::tests::automatic_renewal_spreads_shared_failures_without_delaying_operator_actions",
@@ -160,6 +170,8 @@ LIBRARY = (
     "raft::discovery::tests::staggered_start_preserves_direct_partition_healing",
     "raft::discovery::tests::partition_rejoin_limits_silent_dials_and_preserves_direct_attempts",
     "raft::discovery::tests::missing_peer_retries_bound_failed_rounds_without_starving_healing",
+    "raft::discovery::tests::staged_resume_yields_to_progress_but_cannot_starve_a_missing_peer",
+    "raft::discovery::tests::resumed_partitions_save_dials_only_while_distinct_peers_return",
     "raft::discovery::tests::retained_generations_trigger_bounded_owner_replacement",
     "raft::discovery::tests::transport_counters_distinguish_local_deadlines_from_remote_failures",
     "raft::discovery::tests::inbound_evidence_requires_the_observed_session_and_an_accepted_request",
@@ -183,13 +195,17 @@ LIBRARY = (
     "raft::transport::tests::directory::fleet::rooted_boot_refresh_restores_only_retained_routes",
 )
 SCALE = (
+    "raft::discovery::service_owner_tests::watch_tests::watch_resynchronizes_after_overflow_while_selection_continues",
     "raft::discovery::quorum_tests::partitioned_owners_repair_across_three_partitions",
     "raft::discovery::quorum_tests::partitioned_owners_rejoin_after_managed_voter_loss",
+    "raft::discovery::quorum_tests::interrupt_joint_repair_and_rejoin",
     "raft::discovery::quorum_tests::live_owners_rotate_repair_and_remove",
     "raft::discovery::quorum_tests::targeted_fallback_rejoins_after_managed_voter_loss",
     "raft::discovery::tests::thousand_instances_converge_from_sparse_seeds_after_partition",
     "raft::discovery::tests::thousand_boot_catalog_rollout_verifies_all_generations",
     "raft::discovery::quorum_tests::service_only_owners_stay_out_of_repair_and_voting",
+    "raft::discovery::quorum_tests::named_service_calls_rotate_through_repair_and_withdrawal",
+    "raft::discovery::quorum_tests::named_services_rejoin_with_repaired_voters",
 )
 TRANSITIONS = ("retirement_keeps_required_archive_pins",)
 FLEET = (
@@ -239,6 +255,9 @@ SERVICE_QUORUM = (
 REGISTERED_QUORUM = (
     "raft::discovery::quorum_tests::listener_registered_services_repair_across_seven_partitions",
 )
+NAMED_REJOIN = (
+    "raft::discovery::quorum_tests::thousand_named_services_and_voters_rejoin_across_seven_partitions",
+)
 INVENTORY = (
     "raft::catalog::range_directory::inventory::tests::inventory_walks_8192_groups_on_1000_nodes",
 )
@@ -274,9 +293,12 @@ def run(target, cases, *, ignored=False):
             "--exact", "--test-threads=1", "--color=never", "--format=pretty"]
     if ignored:
         argv.append("--ignored")
+    if cases == PARTITION_POLICY:
+        # Keep per-reader RPC traffic without splitting libtest's result lines.
+        argv.append("--show-output")
     if cases in (NAMED_RPC, MANAGED, RESERVATIONS, SERVICE_BINDINGS, SERVICE_LOOPBACK, SERVICE_QUORUM, REGISTERED_QUORUM, SERVICE_EXTENDED,
                  INVENTORY, LOOPBACK, MANAGED_LOOPBACK, FALLBACK_LOOPBACK,
-                 PARTITION_LOOPBACK, PARTITION_FALLBACK):
+                 PARTITION_LOOPBACK, PARTITION_FALLBACK, NAMED_REJOIN):
         # Stream recovery, convergence and overload samples separately from libtest.
         argv.append("--nocapture")
     print(" ".join([*argv, *cases]), flush=True)
@@ -284,6 +306,9 @@ def run(target, cases, *, ignored=False):
     print(result.stdout, flush=True)
     result.check_returncode()
     verify(result.stdout, cases)
+    if cases == PARTITION_POLICY:
+        report = named_service_evidence.observations(result.stdout)
+        print("Verified service windows", json.dumps(report["summary"]), flush=True)
 
 
 HYBRID = (
@@ -801,6 +826,7 @@ def main():
         run(library, PARTITION_FALLBACK, ignored=True)
         run(library, SERVICE_QUORUM, ignored=True)
         run(library, REGISTERED_QUORUM, ignored=True)
+        run(library, NAMED_REJOIN, ignored=True)
     if args.loopback:
         run(library, SERVICE_LOOPBACK, ignored=True)
     if args.extended_loopback:

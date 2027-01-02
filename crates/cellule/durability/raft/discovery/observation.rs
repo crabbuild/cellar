@@ -38,6 +38,13 @@ pub struct RaftDiscoveryRollout {
     pub leaves_ready: usize,
     pub retired: usize,
     pub paused_for_disruption: bool,
+    /// Recent authenticated traffic for a local managed root retirement.
+    /// Absent when this observer cannot evaluate or does not need the check.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub managed_inbound_recent: Option<bool>,
+    /// An authenticated outbound receipt cannot substitute for inbound traffic.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub managed_outbound_recent: Option<bool>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -78,7 +85,7 @@ pub struct RaftDiscoveryPage {
     pub dropped_frames: u64,
     /// Announcements admitted to the dial pool, including supplemental samples.
     pub feed_requests: u64,
-    /// Subset of feed_requests sent by a renewed owner during catch-up.
+    /// Subset of feed_requests for renewal catch-up or mixed issuer rollout.
     pub renewal_samples: u64,
     /// Direct announcements to missing peers by connected large-partition owners.
     pub missing_requests: u64,
@@ -86,6 +93,10 @@ pub struct RaftDiscoveryPage {
     pub missing_failures: u64,
     /// Missing-peer rounds skipped before selecting a destination or opening a socket.
     pub missing_deferred: u64,
+    /// Subset of deferred turns due to observed growth after any retry
+    /// deadline. Absent when the responding observer lacks this counter.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub missing_growth_deferred: Option<u64>,
     /// Matched, authenticated Feed replies accepted by Foca on the original dial.
     pub feed_replies: u64,
     /// Current local traffic backoff. No peer or credential identifiers.
@@ -121,6 +132,36 @@ impl RaftDiscoveryConnectionFailures {
 
 pub(super) use crate::discovery::observer::{Direction, Feed, Renewal};
 
+// Count completed outbound transports by the purpose chosen at dispatch.
+// Keep this detailed breakdown in the scale harness, off the public API.
+#[cfg(test)]
+#[derive(Clone, Copy, Default)]
+pub(super) struct DialOutcomes {
+    pub completed: u64,
+    pub failed: u64,
+    pub timed_out: u64,
+}
+
+#[cfg(test)]
+pub(super) const DIAL_CLASSES: [(&str, Option<Feed>); 6] = [
+    ("cold", Some(Feed::Cold)),
+    ("resumed", Some(Feed::Resumed)),
+    ("ordinary", Some(Feed::Ordinary)),
+    ("supplemental", Some(Feed::Supplemental)),
+    ("missing", Some(Feed::Missing)),
+    ("protocol", None),
+];
+
+#[cfg(test)]
+pub(super) struct LoopbackTraffic {
+    pub missing: (u64, u64, u64, u64),
+    pub failures: RaftDiscoveryConnectionFailures,
+    pub dials: [DialOutcomes; DIAL_CLASSES.len()],
+    pub reduced: u64,
+    pub late: u64,
+    pub final_samples: u64,
+}
+
 // The host and the recovery controller may have different monotonic origins.
 // Always age trust and exchange timestamps on the recording host's clock.
 struct Source {
@@ -150,7 +191,7 @@ struct State {
     suspects: Roster,
     last: Option<u64>,
     incoming: Option<(Peer, u64)>,
-    outgoing: Option<(Peer, u64)>,
+    managed: rollout::ManagedTraffic,
     rejected: u64,
     failures: RaftDiscoveryConnectionFailures,
     dropped: u64,
@@ -159,7 +200,16 @@ struct State {
     missing_requests: u64,
     missing_failures: u64,
     missing_deferred: u64,
+    missing_growth_deferred: u64,
     feed_replies: u64,
+    #[cfg(test)]
+    dials: [DialOutcomes; DIAL_CLASSES.len()],
+    #[cfg(test)]
+    cold_reduced: u64,
+    #[cfg(test)]
+    late_preferred: u64,
+    #[cfg(test)]
+    final_samples: u64,
     #[cfg(test)]
     probe_replies: u64,
     #[cfg(test)]
@@ -177,6 +227,17 @@ struct State {
 pub(crate) struct Monitor(Arc<Mutex<State>>);
 
 impl State {
+    #[cfg(test)]
+    fn completed(&mut self, purpose: Option<Feed>) -> &mut DialOutcomes {
+        let i = DIAL_CLASSES
+            .iter()
+            .position(|(_, p)| *p == purpose)
+            .unwrap();
+        let counts = &mut self.dials[i];
+        counts.completed += 1;
+        counts
+    }
+
     fn mode_basis(
         &self,
         local: NodeId,
@@ -249,6 +310,14 @@ impl Monitor {
     pub(super) fn loopback_members(&self) -> (NodeId, Roster) {
         let state = self.0.lock();
         (state.source.as_ref().unwrap().local, state.observed.clone())
+    }
+
+    #[cfg(test)]
+    pub(super) fn loopback_observer(&self) -> NodeId {
+        let state = self.0.lock();
+        let local = state.source.as_ref().unwrap().local;
+        assert!(!state.observed.contains_key(&local));
+        local
     }
 
     // Sample all owners inside the overload schedule without constructing
@@ -488,7 +557,7 @@ impl Monitor {
             s.suspects.clear();
             s.last = None;
             s.incoming = None;
-            s.outgoing = None;
+            s.managed = rollout::ManagedTraffic::default();
         }
     }
 
@@ -509,6 +578,11 @@ impl Monitor {
     }
 
     #[cfg(test)]
+    pub(super) fn loopback_generation_changes(&self) -> u64 {
+        self.0.lock().renewals
+    }
+
+    #[cfg(test)]
     pub(super) fn loopback_renewals(&self) -> (u64, Option<Renewal>) {
         let s = self.0.lock();
         (s.automatic_renewals, s.last_renewal)
@@ -519,40 +593,8 @@ impl Monitor {
         self.0.lock().phase == "renewing"
     }
 
-    pub(super) fn exchanged(
-        &self,
-        trust: &crate::raft::fleet_catalog::FleetTrustSnapshot,
-        now: u64,
-    ) -> bool {
-        let (local, directions) = {
-            let s = self.0.lock();
-            let Some(source) = &s.source else {
-                return false;
-            };
-            (source.local, [s.incoming, s.outgoing])
-        };
-        let Some(observer) = trust.node(local) else {
-            return false;
-        };
-        directions.into_iter().all(|entry| {
-            let Some((peer, at)) = entry else {
-                return false;
-            };
-            let Some(host) = trust.node(peer.node) else {
-                return false;
-            };
-            host.discovery_partition() == observer.discovery_partition()
-                && host.permits_transport()
-                && now.checked_sub(at).is_some_and(|age| age <= 30_000)
-                && trust.discovery_for(host).is_some_and(|(generation, ad)| {
-                    !trust.revoked(ad.certificate)
-                        && host
-                            .boot_binding()
-                            .ok()
-                            .and_then(|b| Peer::from_binding(&b, generation).ok())
-                            == Some(peer)
-                })
-        })
+    pub(super) fn managed_traffic(&self) -> rollout::ManagedTraffic {
+        self.0.lock().managed.clone()
     }
 
     #[cfg(test)]
@@ -561,9 +603,21 @@ impl Monitor {
     }
 
     #[cfg(test)]
-    pub(super) fn missing_counts(&self) -> (u64, u64, u64) {
+    pub(super) fn loopback_traffic(&self) -> LoopbackTraffic {
         let s = self.0.lock();
-        (s.missing_requests, s.missing_failures, s.missing_deferred)
+        LoopbackTraffic {
+            missing: (
+                s.missing_requests,
+                s.missing_failures,
+                s.missing_deferred,
+                s.missing_growth_deferred,
+            ),
+            failures: s.failures,
+            dials: s.dials,
+            reduced: s.cold_reduced,
+            late: s.late_preferred,
+            final_samples: s.final_samples,
+        }
     }
 
     #[cfg(test)]
@@ -625,6 +679,8 @@ impl Monitor {
                 leaves_ready: 0,
                 retired: 0,
                 paused_for_disruption: trust.disruption_held,
+                managed_inbound_recent: None,
+                managed_outbound_recent: None,
             }),
             mode: s.mode,
             proposed_refreshes: s.proposed,
@@ -642,6 +698,7 @@ impl Monitor {
             missing_requests: s.missing_requests,
             missing_failures: s.missing_failures,
             missing_deferred: s.missing_deferred,
+            missing_growth_deferred: Some(s.missing_growth_deferred),
             feed_replies: s.feed_replies,
             backoff_reason: s.backoff_reason.map(str::to_owned),
             renewals: s.renewals,
@@ -652,6 +709,11 @@ impl Monitor {
             next_cursor: None,
         };
         let observed = s.observed.clone();
+        let managed = (fresh
+            && trust.rollout.is_some()
+            && matches!(s.phase, "active" | "joining")
+            && s.mode != RaftDiscoveryMode::TargetedOnly)
+            .then(|| s.managed.clone());
         drop(s);
         let prefix = format!(
             "{}.{}.{}.",
@@ -696,6 +758,16 @@ impl Monitor {
                 status.overlap_ready += usize::from(stage >= TrustStage::Overlap);
                 status.leaves_ready += usize::from(stage >= TrustStage::Reissued);
                 status.retired += usize::from(stage == TrustStage::Final);
+                if let Some(traffic) = managed.as_ref().filter(|_| {
+                    host.node() == local
+                        && stage == TrustStage::Reissued
+                        && !trust.revoked(ad.certificate)
+                        && rollout::has_local_peer(&trust, local)
+                }) {
+                    let (incoming, outgoing) = traffic.directions(&trust, local, now);
+                    status.managed_inbound_recent = Some(incoming);
+                    status.managed_outbound_recent = Some(outgoing);
+                }
                 trust_stage = Some(stage.label().to_owned());
             }
             let revoked = trust.revoked(ad.certificate);
@@ -771,12 +843,13 @@ impl RaftDiscoveryPage {
             "Foca is suspended. Check targeted endpoint resolution and each quorum separately."
         } else if matches!(self.phase.as_str(), "renewing" | "stopped") {
             "Check certificate validity and generation admission. Continue targeted resolution."
-        } else if self
-            .rollout
-            .as_ref()
-            .is_some_and(|r| r.retired < r.participants)
-        {
-            "Check the trust rollout stage on each eligible boot before retiring old roots."
+        } else if let Some(r) = self.rollout.as_ref().filter(|r| r.retired < r.participants) {
+            match (r.managed_inbound_recent, r.managed_outbound_recent) {
+                (Some(false), Some(false)) => "Check both directions of managed peer traffic before retiring old roots. Service traffic cannot satisfy this check.",
+                (Some(false), Some(true)) => "Verify managed peers can reach this listener before retiring old roots.",
+                (Some(true), Some(false)) => "Verify outbound connections to managed peers before retiring old roots.",
+                _ => "Check the trust rollout stage on each eligible boot before retiring old roots.",
+            }
         } else if self.eligible_peers == 0 {
             "No other eligible discovery participants are enrolled in this partition."
         } else if self.exchange_age_ms.is_none_or(|age| age > 30_000) {
@@ -832,10 +905,11 @@ impl crate::discovery::observer::Observer for Monitor {
         let mut s = self.0.lock();
         s.last = Some(now);
         s.incoming = Some((peer, now));
+        s.managed.inbound(peer, now);
     }
 
     fn sent(&self, peer: Peer, now: u64) {
-        self.0.lock().outgoing = Some((peer, now));
+        self.0.lock().managed.outbound(peer, now);
     }
 
     fn rejected(&self) {
@@ -845,20 +919,39 @@ impl crate::discovery::observer::Observer for Monitor {
 
     fn failed(&self, direction: Direction, timeout: bool) {
         let mut s = self.0.lock();
-        if matches!(direction, Direction::OutboundMissing) {
-            s.missing_failures = s.missing_failures.saturating_add(1);
+        if let Direction::Outbound(feed) = direction {
+            if feed == Some(Feed::Missing) {
+                s.missing_failures = s.missing_failures.saturating_add(1);
+            }
+            #[cfg(test)]
+            {
+                let counts = s.completed(feed);
+                counts.failed += 1;
+                counts.timed_out += u64::from(timeout);
+            }
         }
         let count = match (direction, timeout) {
             (Direction::Inbound, false) => &mut s.failures.inbound_errors,
             (Direction::Inbound, true) => &mut s.failures.inbound_timeouts,
-            (Direction::Outbound | Direction::OutboundMissing, false) => {
-                &mut s.failures.outbound_errors
-            }
-            (Direction::Outbound | Direction::OutboundMissing, true) => {
-                &mut s.failures.outbound_timeouts
-            }
+            (Direction::Outbound(_), false) => &mut s.failures.outbound_errors,
+            (Direction::Outbound(_), true) => &mut s.failures.outbound_timeouts,
         };
         *count = count.saturating_add(1);
+    }
+
+    #[cfg(test)]
+    fn loopback_reduced(&self) {
+        self.0.lock().cold_reduced += 1;
+    }
+
+    #[cfg(test)]
+    fn loopback_late(&self) {
+        self.0.lock().late_preferred += 1;
+    }
+
+    #[cfg(test)]
+    fn loopback_final_sample(&self) {
+        self.0.lock().final_samples += 1;
     }
 
     fn dropped(&self) {
@@ -870,15 +963,23 @@ impl crate::discovery::observer::Observer for Monitor {
         let mut s = self.0.lock();
         s.feed_requests = s.feed_requests.saturating_add(1);
         match feed {
-            Feed::Ordinary => (),
+            Feed::Ordinary | Feed::Cold | Feed::Resumed => (),
             Feed::Supplemental => s.renewal_samples = s.renewal_samples.saturating_add(1),
             Feed::Missing => s.missing_requests = s.missing_requests.saturating_add(1),
         }
     }
 
-    fn missing_deferred(&self) {
+    #[cfg(test)]
+    fn dial_succeeded(&self, purpose: Option<Feed>) {
+        self.0.lock().completed(purpose);
+    }
+
+    fn missing_deferred(&self, growing: bool) {
         let mut s = self.0.lock();
         s.missing_deferred = s.missing_deferred.saturating_add(1);
+        if growing {
+            s.missing_growth_deferred = s.missing_growth_deferred.saturating_add(1);
+        }
     }
 
     fn accepted_reply(&self, message: &foca::Message<Peer>) {

@@ -56,23 +56,7 @@ impl FleetSnapshot {
         let Some(expected) = digest else {
             return Ok(Revocations::default());
         };
-        let (pins, _) = self
-            .owner
-            .read::<Vec<PinDigest>>(&path(expected), KIND, ROOT_LIMIT)
-            .await?
-            .ok_or(FleetCatalogError::MissingRoot)?;
-        if pins.is_empty()
-            || pins.len() > MAX_PINS
-            || pins[0] == [0; 32]
-            || !pins.windows(2).all(|w| w[0] < w[1])
-            || hash(&encode(KIND, &pins, ROOT_LIMIT)?) != expected
-        {
-            return Err(FleetCatalogError::Corrupt("discovery denials"));
-        }
-        Ok(Revocations {
-            digest,
-            pins: Arc::new(pins),
-        })
+        self.owner.read_denials(expected).await
     }
 
     pub(super) async fn require_allowed_leaf(&self, pin: PinDigest) -> Result<()> {
@@ -89,9 +73,72 @@ impl FleetSnapshot {
     }
 }
 
+impl Inner {
+    async fn read_denials(&self, expected: PinDigest) -> Result<Revocations> {
+        let (pins, _) = self
+            .read::<Vec<PinDigest>>(&path(expected), KIND, ROOT_LIMIT)
+            .await?
+            .ok_or(FleetCatalogError::MissingRoot)?;
+        if pins.is_empty()
+            || pins.len() > MAX_PINS
+            || pins[0] == [0; 32]
+            || !pins.windows(2).all(|w| w[0] < w[1])
+            || hash(&encode(KIND, &pins, ROOT_LIMIT)?) != expected
+        {
+            return Err(FleetCatalogError::Corrupt("discovery denials"));
+        }
+        Ok(Revocations {
+            digest: Some(expected),
+            pins: Arc::new(pins),
+        })
+    }
+}
+
+/// One immutable denial list per catalog family. Neither the mutable head
+/// nor a caller's decision is cached. An older digest cannot serve a new cut.
+#[derive(Default)]
+pub(super) struct ServiceDenials(tokio::sync::Mutex<Option<(DomainToken, Revocations)>>);
+
 impl FleetCatalog {
-    /// Permanently deny the SHA-256 digest of a DER discovery leaf in this
-    /// fleet. This never fences storage, changes a voter, or proves isolation.
+    pub(crate) async fn allows_service_caller(
+        &self,
+        status: &FleetServiceStatus,
+        pin: PinDigest,
+    ) -> Result<bool> {
+        self.allows_service_leaves(status.authority.denials, pin, None)
+            .await
+    }
+
+    // Only service lookups reuse immutable lists. Boot changes and trust
+    // refreshes retain their independent reads and monotonicity checks.
+    pub(super) async fn allows_service_leaves(
+        &self,
+        digest: Option<PinDigest>,
+        leaf: PinDigest,
+        second: Option<PinDigest>,
+    ) -> Result<bool> {
+        let Some(expected) = digest else {
+            return Ok(true);
+        };
+        let allows = |set: &Revocations| {
+            set.pins.binary_search(&leaf).is_err()
+                && second.is_none_or(|pin| set.pins.binary_search(&pin).is_err())
+        };
+        let mut cached = self.inner.heartbeat_io.service_denials.0.lock().await;
+        if let Some((owner, denials)) = cached.as_ref() {
+            if owner.same_owner(&self.inner.domain) && denials.digest == Some(expected) {
+                return Ok(allows(denials));
+            }
+        }
+        let denials = self.inner.read_denials(expected).await?;
+        let allowed = allows(&denials);
+        *cached = Some((self.inner.domain.clone(), denials));
+        Ok(allowed)
+    }
+
+    /// Permanently deny the SHA-256 digest of a discovery, application server
+    /// or application caller leaf in this fleet. This never fences storage,
+    /// changes a voter, or proves isolation.
     /// Keep the original request identity to reconcile an uncertain result.
     pub async fn revoke_discovery_certificate(
         &self,

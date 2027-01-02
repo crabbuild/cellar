@@ -7,7 +7,7 @@ use super::{
     codec::Wire,
     exchange::{protocol_packets, suspicion_notice, Capture, Expected},
     hints::{Hint, Hints},
-    seeds::{MissingRetry, ResumeSeeds, Round},
+    seeds::{FinalSamples, MissingRetry, ResumeSeeds, Round},
     *,
 };
 use crate::asyncrt;
@@ -125,6 +125,21 @@ pub(crate) enum Update<'a> {
 
 /// A verified authority view. Equality of routes does not imply equal expiry.
 pub(crate) trait Publication: Clone {
+    /// Optional sampling policy owned by one listener. Ordinary lease
+    /// publications have no managed certificate rollout to coordinate.
+    type Rollout: Default + Send;
+
+    fn rollout_sample(
+        &self,
+        _state: &mut Self::Rollout,
+        _own: Peer,
+        _now: u64,
+        _peers: &RwLock<Roster>,
+        _rng: &mut impl Rng,
+    ) -> Option<Peer> {
+        None
+    }
+
     fn revoked(&self, pin: [u8; 32]) -> bool;
 
     /// Called only for a peer in the installed roster.
@@ -385,15 +400,6 @@ pub(crate) fn discovery_config(
 }
 
 impl<M: Observer> Runtime<M> {
-    pub(crate) async fn run_with_announcement_delay<T: Publication>(
-        &self,
-        trust: watch::Receiver<(u64, T)>,
-        stop: watch::Receiver<bool>,
-        announce_after: u64,
-    ) -> anyhow::Result<()> {
-        self.run(trust, stop, announce_after, None).await
-    }
-
     pub(crate) async fn run<T: Publication>(
         &self,
         mut trust: watch::Receiver<(u64, T)>,
@@ -477,21 +483,27 @@ impl<M: Observer> Runtime<M> {
         let mut writing = FuturesUnordered::new();
         let mut receipts = Dials::default();
         let mut catch_up = 0u8;
-        let mut retry = MissingRetry::default();
+        let resuming = large && resume_seeds.is_some();
+        let mut retry = MissingRetry::new(resuming);
+        let mut final_samples = FinalSamples::new(resuming);
         let mut tokens = 128 * 1024u64;
         let mut last = asyncrt::mono_ms();
+        let started = last;
         let mut schedule = asyncrt::rng("raft-discovery-seeds");
         // Accept traffic immediately. Give remote safety polls a chance
         // to install our new signed generation before requesting Feeds.
-        let announce_after = if large && resume_seeds.is_some() {
+        let announce_after = if resuming {
             announce_after.max(last.saturating_add(schedule.gen_range(500..=750)))
         } else {
             announce_after
         };
         let mut announce = announce_after;
+        #[cfg(test)]
+        let mut first_round = true;
         let mut seed = schedule.gen_range(0..usize::MAX);
         let mut rejoin = Rejoin::new(own, last, schedule.gen_range(0..usize::MAX));
         rejoin.next = rejoin.next.max(announce_after);
+        let mut rollout_samples = T::Rollout::default();
         let mut announcements = AccumulatingRuntime::new();
         let mut samples = AccumulatingRuntime::new();
         loop {
@@ -597,7 +609,8 @@ impl<M: Observer> Runtime<M> {
                     )
                     .max(announce_after);
                 }
-                // A renewal can advance the deadline without changing routes.
+                // A signed Fleet lease can advance the deadline alone.
+                // A remote service can advance the issuer barrier alone.
                 roster_cut = cut;
             }
             anyhow::ensure!(
@@ -615,18 +628,25 @@ impl<M: Observer> Runtime<M> {
                 shedding = next_shedding;
                 owner.set_config(discovery_config(large, started_large, shedding)?)?;
             }
-            let mut round = Round::Ordinary;
+            let mut seed_feed = Feed::Ordinary;
             if now >= announce {
                 // During a staggered start, many published listeners may not
                 // yet be accepting traffic. Sample connected peers for Feeds,
                 // keeping every fourth attempt for direct partition healing.
                 let connected = seeds.connected();
-                let resumed = resume_seeds
-                    .take()
-                    .filter(|_| large && connected.is_empty())
-                    .map(|sample| sample.targets(&roster.read()))
-                    .unwrap_or_default();
+                let resumed = if resume_seeds.is_some() {
+                    ResumeSeeds::poll(
+                        &mut resume_seeds,
+                        &roster.read(),
+                        now,
+                        started,
+                        connected.len(),
+                    )
+                } else {
+                    Vec::new()
+                };
                 let targets = if !resumed.is_empty() {
+                    seed_feed = Feed::Resumed;
                     resumed
                 } else if sample_connected(destinations.len(), connected.len(), &mut catch_up) {
                     let index = schedule.gen_range(0..connected.len());
@@ -637,19 +657,41 @@ impl<M: Observer> Runtime<M> {
                         .into_iter()
                         .collect()
                 } else {
-                    round = retry.round(now, destinations.len(), connected.len());
-                    if round == Round::Defer {
+                    let round = retry.round(now, destinations.len(), connected.len());
+                    if matches!(round, Round::Backoff | Round::Growing) {
                         // Keep the next missing rank. Never redirect a
                         // skipped request to a connected listener.
-                        self.monitor.missing_deferred();
+                        self.monitor.missing_deferred(round == Round::Growing);
                         Vec::new()
                     } else {
+                        if round == Round::Missing {
+                            seed_feed = Feed::Missing;
+                        } else if connected.is_empty() {
+                            seed_feed = Feed::Cold;
+                        }
                         seeds.targets(&roster.read(), &mut seed)
                     }
                 };
                 // Cursor advancement is one rank per cold round. A congested
                 // listener can still visit every seed with a single dial.
-                for target in targets.into_iter().take(if shedding { 1 } else { 3 }) {
+                let limit = if shedding {
+                    1
+                } else if seed_feed == Feed::Cold {
+                    resume_seeds.as_mut().map_or(3, ResumeSeeds::cold_limit)
+                } else {
+                    3
+                };
+                #[cfg(test)]
+                {
+                    if !first_round && seed_feed == Feed::Resumed {
+                        self.monitor.loopback_late();
+                    }
+                    if seed_feed == Feed::Cold && !shedding && limit == 1 {
+                        self.monitor.loopback_reduced();
+                    }
+                    first_round = false;
+                }
+                for target in targets.into_iter().take(limit) {
                     owner.announce(target, &mut announcements)?;
                 }
                 announce = now.saturating_add(if owner.num_members() == 0 {
@@ -699,7 +741,15 @@ impl<M: Observer> Runtime<M> {
                     }
                     OwnedNotification::MemberUp(peer) | OwnedNotification::Rename(_, peer) => {
                         seeds.observe(&roster.read(), peer, true);
-                        retry.joined(now, seeds.connected().len());
+                        let connected = seeds.connected().len();
+                        if connected > 0 {
+                            resume_seeds = None;
+                        }
+                        if connected + 1 >= destinations.len() {
+                            retry.reset();
+                        } else {
+                            retry.joined(now, connected);
+                        }
                         self.monitor.up(peer);
                         if roster.read().get(&peer.node) == Some(&peer)
                             && roster_cut.allows_hint(own, peer)
@@ -750,6 +800,30 @@ impl<M: Observer> Runtime<M> {
                     owner.announce(peer, &mut samples)?;
                 }
             }
+            if rejoin.next == u64::MAX {
+                if let Some(node) = final_samples.poll(now, &seeds, shedding, &mut schedule) {
+                    if let Some(peer) = roster.lookup(node) {
+                        owner.announce(peer, &mut samples)?;
+                        #[cfg(test)]
+                        self.monitor.loopback_final_sample();
+                    }
+                }
+            }
+            // Use the optional sample budget, never the probe reserve.
+            // Read the latest verified policy even when only a remote
+            // service advanced the floor and local routes are unchanged.
+            if !shedding && !own.service_only && now >= announce_after {
+                let target = roster_cut.rollout_sample(
+                    &mut rollout_samples,
+                    own,
+                    now,
+                    &roster,
+                    &mut schedule,
+                );
+                if let Some(peer) = target {
+                    owner.announce(peer, &mut samples)?;
+                }
+            }
             // Drain protocol traffic before the seed fanout. A delayed
             // announcement must not starve a probe and trigger a spurious
             // Defunct transition followed by an authority generation write.
@@ -774,7 +848,7 @@ impl<M: Observer> Runtime<M> {
                 let Some((ad, name)) = destinations.get(&target.node) else {
                     continue;
                 };
-                let mut missing = false;
+                let mut feed = None;
                 let mut body = packet.as_ref();
                 let expected = Wire(&roster)
                     .decode_header(&mut body)
@@ -784,12 +858,10 @@ impl<M: Observer> Runtime<M> {
                         if matches!(h.message, foca::Message::Announce) {
                             let purpose = if sample {
                                 Feed::Supplemental
-                            } else if round == Round::Missing {
-                                Feed::Missing
                             } else {
-                                Feed::Ordinary
+                                seed_feed
                             };
-                            missing = purpose == Feed::Missing;
+                            feed = Some(purpose);
                             self.monitor.feed_request(purpose);
                         }
                         Expected::for_request(&roster, &h, body)
@@ -800,8 +872,7 @@ impl<M: Observer> Runtime<M> {
                     abortable(async move { asyncrt::timeout(TIMEOUT, send).await });
                 let slot = dialing.register(target.node, cancel)?;
                 let leaf = ad.certificate;
-                outgoing
-                    .push(async move { (slot, target, leaf, expected, missing, now, send.await) });
+                outgoing.push(async move { (slot, target, leaf, expected, feed, now, send.await) });
             }
             let mut wake = announce.min(rejoin.next).min(checked.saturating_add(5000));
             if let Some(Reverse((at, _))) = timers.peek() {
@@ -832,9 +903,10 @@ impl<M: Observer> Runtime<M> {
                     }
                     continue;
                 },
-                Some((slot,peer,leaf,expected,missing,started,result)) = outgoing.next(), if !outgoing.is_empty() => {
+                Some((slot,peer,leaf,expected,feed,started,result)) = outgoing.next(), if !outgoing.is_empty() => {
                     dialing.finish(slot);
                     let Ok(result) = result else { continue };
+                    let missing = feed == Some(Feed::Missing);
                     // The dial carries its original purpose through any
                     // concurrent roster updates. Cancellation isn't a miss.
                     let finished = asyncrt::mono_ms();
@@ -842,16 +914,19 @@ impl<M: Observer> Runtime<M> {
                         if result.is_err() {
                             pressure.congested(finished, "dial_timeout");
                         }
-                        let direction = if missing {
+                        if missing {
                             retry.failed(finished, seeds.connected().len(), &mut schedule);
-                            Direction::OutboundMissing
-                        } else {
-                            Direction::Outbound
-                        };
-                        self.monitor.failed(direction, result.is_err());
+                        } else if feed == Some(Feed::Cold) {
+                            if let Some(pending) = &mut resume_seeds {
+                                pending.failed();
+                            }
+                        }
+                        self.monitor.failed(Direction::Outbound(feed), result.is_err());
                         tracing::debug!("discovery send failed");
                         continue;
                     };
+                    #[cfg(test)]
+                    self.monitor.dial_succeeded(feed);
                     if !current_exchange(&trust, &roster_cut, self.local, checked, finished)? {
                         continue;
                     }

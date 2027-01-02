@@ -183,11 +183,16 @@ impl FleetSnapshot {
     pub(super) async fn require_discovery_boot(&self, ad: Option<Advertisement>) -> Result<()> {
         if let Some(ad) = ad {
             self.require_allowed_leaf(ad.certificate).await?;
-            if let Some(policy) = &self.head.trust_rollout {
-                policy.stage(ad)?;
-            } else if ad.bundle != ad.verified_by {
-                return Err(FleetCatalogError::Conflict);
-            }
+            self.require_discovery_issuer(ad)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn require_discovery_issuer(&self, ad: Advertisement) -> Result<()> {
+        if let Some(policy) = &self.head.trust_rollout {
+            policy.stage(ad)?;
+        } else if ad.bundle != ad.verified_by {
+            return Err(FleetCatalogError::Conflict);
         }
         Ok(())
     }

@@ -12,14 +12,22 @@ from unittest.mock import MagicMock, patch
 import discovery_scale as scale
 import store_probe
 import trial_clock
+from test_named_service_evidence import service_windows
 
 
-def results(names):
-    return ("".join(f"test {name} ... ok\n" for name in names)
+def results(names, *, include_windows=True):
+    windows = service_windows() if include_windows and tuple(names) == scale.PARTITION_POLICY else ""
+    return (windows + "".join(f"test {name} ... ok\n" for name in names)
             + f"test result: ok. {len(names)} passed; 0 failed; 0 ignored; 1 filtered out\n")
 
 
 class DiscoveryScaleTests(unittest.TestCase):
+    def test_catalog_checks_require_service_windows_even_after_libtest_success(self):
+        success = subprocess.CompletedProcess([], 0, results(scale.PARTITION_POLICY, include_windows=False))
+        with patch("subprocess.run", return_value=success), contextlib.redirect_stdout(io.StringIO()), \
+                self.assertRaisesRegex(ValueError, "service windows"):
+            scale.run(("cellule", "--test", "native_raft_fleet_catalog"), scale.PARTITION_POLICY)
+
     def test_store_clock_requires_the_whole_offset_interval_inside_the_budget(self):
         context = "colima-cellule-multi-raft-test"
         with patch("time.time_ns", side_effect=[10**9, 1_200_000_000] * 3), \
@@ -492,6 +500,10 @@ class DiscoveryScaleTests(unittest.TestCase):
             "service_registration::sdk::node::lease_shutdown_joins_node_and_reports_admitted_rpc_drain_timeout",
             "service_registration::sdk::node::workload_policy_renews_rejoins_and_fences_stale_clients",
             "service_registration::sdk::node::workload_group_rotates_both_directions_without_reopening_drained_slots",
+            "service_registration::sdk::named::named_calls_share_pages_without_sharing_authority_or_blocking_other_dials",
+            "service_registration::sdk::readers::independent_readers_verify_named_rpc_through_scale_and_fallback",
+            "service_registration::sdk::rotation::caller_source_rejects_foreign_scopes_and_late_issuance",
+            "service_registration::sdk::rotation::caller_rotation_and_revocation_preserve_admitted_work",
             "service_registration::sdk::invalid_declarations_leave_no_registration",
             "service_registration::sdk::malformed_frames_backpressure_and_ambiguous_timeout_never_replay",
             "service_registration::lost_publication_and_withdrawal_replies_preserve_one_boot",
@@ -537,6 +549,24 @@ class DiscoveryScaleTests(unittest.TestCase):
                       scale.INVENTORY)
         self.assertIn("raft::discovery::quorum_tests::live_owners_rotate_repair_and_remove",
                       scale.SCALE)
+        self.assertIn("raft::discovery::service_owner_tests::issuer_tests::mixed_issuer_rotates_live_managed_and_service_listeners",
+                      scale.LIBRARY)
+        self.assertIn("raft::discovery::rollout::mixed_rollout_samples_cover_only_managed_neighbors_without_hotspots",
+                      scale.LIBRARY)
+        self.assertIn("raft::discovery::tests::late_resume_prefers_one_verified_wave_without_skipping_cold_ranks",
+                      scale.LIBRARY)
+        self.assertIn("raft::discovery::tests::final_resume_feed_repairs_a_single_gap_without_contacting_the_missing_peer",
+                      scale.LIBRARY)
+        self.assertIn("raft::discovery::tests::discovery_generation_budget_releases_only_expired_slots",
+                      scale.LIBRARY)
+        self.assertIn("raft::discovery::tests::staged_resume_yields_to_progress_but_cannot_starve_a_missing_peer",
+                      scale.LIBRARY)
+        self.assertIn("raft::discovery::tests::resumed_partitions_save_dials_only_while_distinct_peers_return",
+                      scale.LIBRARY)
+        self.assertIn("raft::discovery::quorum_tests::named_service_calls_rotate_through_repair_and_withdrawal",
+                      scale.SCALE)
+        self.assertIn("raft::discovery::service_owner_tests::watch_tests::watch_resynchronizes_after_overflow_while_selection_continues",
+                      scale.SCALE)
         self.assertIn("raft::discovery::quorum_tests::thousand_live_owners_rotate_repair_and_remove",
                       scale.LOOPBACK)
         self.assertIn("raft::discovery::quorum_tests::targeted_fallback_rejoins_after_managed_voter_loss",
@@ -553,6 +583,10 @@ class DiscoveryScaleTests(unittest.TestCase):
             "raft::discovery::quorum_tests::thousand_partitioned_owners_rejoin_after_managed_voter_loss",))
         self.assertEqual(scale.REGISTERED_QUORUM, (
             "raft::discovery::quorum_tests::listener_registered_services_repair_across_seven_partitions",))
+        self.assertIn("raft::discovery::quorum_tests::named_services_rejoin_with_repaired_voters",
+                      scale.SCALE)
+        self.assertEqual(scale.NAMED_REJOIN, (
+            "raft::discovery::quorum_tests::thousand_named_services_and_voters_rejoin_across_seven_partitions",))
 
         self.assertEqual(scale.SERVICE_EXTENDED, (
             "raft::discovery::service_owner_tests::ten_thousand_service_owners_and_a_managed_boot",))
@@ -575,7 +609,7 @@ class DiscoveryScaleTests(unittest.TestCase):
             if set(flags) & {"--quorum-loopback", "--loopback"}:
                 groups.extend((scale.NAMED_RPC, scale.INVENTORY, scale.LOOPBACK, scale.MANAGED_LOOPBACK, scale.FALLBACK_LOOPBACK,
                                scale.PARTITION_LOOPBACK, scale.PARTITION_FALLBACK, scale.SERVICE_QUORUM,
-                               scale.REGISTERED_QUORUM))
+                               scale.REGISTERED_QUORUM, scale.NAMED_REJOIN))
             if "--loopback" in flags:
                 groups.append(scale.SERVICE_LOOPBACK)
             if "--extended-loopback" in flags:
@@ -591,10 +625,11 @@ class DiscoveryScaleTests(unittest.TestCase):
                 if group == scale.NAMED_RPC:
                     self.assertEqual(argv[argv.index("--test")+1], "native_raft_fleet_catalog")
                 stream = group in (scale.NAMED_RPC, scale.RESERVATIONS, scale.SERVICE_BINDINGS, scale.SERVICE_QUORUM, scale.SERVICE_LOOPBACK,
-                                   scale.REGISTERED_QUORUM, scale.SERVICE_EXTENDED, scale.INVENTORY,
+                                   scale.REGISTERED_QUORUM, scale.NAMED_REJOIN, scale.SERVICE_EXTENDED, scale.INVENTORY,
                                    scale.LOOPBACK, scale.MANAGED_LOOPBACK, scale.FALLBACK_LOOPBACK,
                                    scale.PARTITION_LOOPBACK, scale.PARTITION_FALLBACK)
                 self.assertEqual("--ignored" in argv, group == scale.SCALE or stream)
+                self.assertEqual("--show-output" in argv, group == scale.PARTITION_POLICY)
                 self.assertEqual("--nocapture" in argv, stream or group == scale.MANAGED)
 
     def test_second_managed_trial_must_pass_independently(self):

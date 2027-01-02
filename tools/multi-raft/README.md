@@ -24,7 +24,7 @@ These local checks cannot establish performance across independent hosts, zones 
 | Question | Tool | Runs as |
 | --- | --- | --- |
 | Can batching cut heartbeat PUTs by at least 90% over 996 services and four managed hosts? | [`discovery_scale.py --hybrid-rustfs --backend "$backend"`](discovery_scale.py) | Optimized loopback trials, fresh versioned bucket for availability only |
-| How much storage traffic accompanies verified service joins, assignments, quorum writes and repair? | [`full_fleet.py --rate 1000 --binary "$binary" --output "$out"`](full_fleet.py) | Local RustFS, 996 serial joins through first verified response, then 100 callers in hot bursts and uniform traffic. Use the idle and assignment read limits documented in `--help`. |
+| What does storage handle during service joins, assignments, quorum writes and repair? | [`full_fleet.py --rate 1000 --production-archive --binary "$binary" --output "$out"`](full_fleet.py) | Local RustFS with 996 services. Choose `--rejoin` to suspend Foca before load or `--interrupt-repair` to suspend during joint consensus, restart the controller and replay 140 commands. See `--help` for read limits. |
 | Can shared batches reduce uniform GET + HEAD counts and read bytes after saturation? | [`discovery_scale.py --hybrid-load --sustained-overload --backend "$backend"`](discovery_scale.py) | Verify carried versions. Each of [600 bursts](../../crates/cellule/tests/support/cell_group_discovery_overload.rs) over 60 seconds must refuse 32 excess hot dials while serving 32 hot and 64 rotating requests. Both modes must repair both RF3 groups. |
 | Do 20 quorum receipts survive ten boot replacements in a minute and two RF3 repairs? | [`discovery_scale.py --hybrid-churn --backend "$backend"`](discovery_scale.py) | Active and suspended 1,000-owner loopback trials, versioned availability only |
 | Does one behavior of a shared group hold against a real store? | [`cell_groups.py`](#run-the-fixed-case-sets) | One native test process |
@@ -99,7 +99,7 @@ python3 tools/multi-raft/cell_groups.py --suite archive \
 | `javascript-*`, `python-*` | The same through the language adapters |
 | `native-docker*`, `controller-provider`, `provider-journals` | Containers that belong to cells in a group |
 | `managed-foca-recovery` | Rotate a live voter certificate, inspect peers, resume two original voters under a hold and verify repair against RustFS |
-| `foca-availability` | Reconcile lost heartbeats and deliver delayed writes after expiry, cutover and rollback on versioned RustFS |
+| `foca-availability` | Verify named RPC, heartbeat expiry, lost replies and delayed writes after cutover and rollback on versioned RustFS |
 | `foca-fleet` | Rotate ordinary Fleet listeners, fall back to targeted reads and replace a crashed writer at the same address on versioned RustFS |
 | `managed-foca-disaster` | Restore stable histories under an existing evacuation and verify fence receipts from a cold process against RustFS |
 | `managed-*` | Placement, split, merge, repair and retirement in a managed fleet |
@@ -109,7 +109,7 @@ python3 tools/multi-raft/cell_groups.py --suite archive \
 source changed meanwhile. Its `limitations` field says what the set does not prove.
 
 Run the [discovery checks](discovery_scale.py) from the repository root.
-The runner checks the exact test names and stops on missing or failed cases.
+Both discovery runners [check 36 service windows](named_service_evidence.py) across two callers, active and targeted modes, and one, four then three providers. Counts cover foreground client reads only.
 
 ```sh
 python3 tools/multi-raft/discovery_scale.py
@@ -163,8 +163,8 @@ One caller shares readers over 120 operations per window with one, four, then th
 
 ### Mixed fleets on loopback
 
-Compare 1,024 services and 16 managed owners with one or all services registering serially with local journals. Verify calls across same-address restart and two RF3
-repairs, renewed heartbeats for every listener-owned boot and retained reservations.
+Run 1,024 services alongside 16 managed owners. Journal one or all registrations. Verify exact-ID calls through same-address restart and RF3 repair.
+With all registered, [test named calls](../../crates/cellule/tests/support/cell_group_discovery_named.rs) to every boot. Check process echoes, heartbeat renewal, retained reservations and an empty watch after withdrawal.
 Time launch, convergence and withdrawals. Use `--loopback` for catalog stress and 2,049 listeners.
 
 Use `--extended-loopback` on a dedicated host for 10,000 service listeners
@@ -209,7 +209,7 @@ Separately observe without scheduling hints, close all listeners before voter lo
 and verify both repairs through targeted resolution. Require every survivor to
 observe removal, resume with a signed successor in staggered order and converge.
 
-Both large fallback trials must defer direct retries. Separate deferred turns from outbound failures during resume.
+All three [fallback trials](rejoin_evidence.py) verify writes, exact replay and linearizable reads while suspended, halfway through rejoin and after convergence. Check sampled p99 and last-listener times, failures and deferrals. The mixed run also requires named calls in each stage and 984 unchanged service boots, then withdrawal.
 
 ## Partitioned loopback and external storage
 
