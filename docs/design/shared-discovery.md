@@ -156,7 +156,7 @@ Qualify [1,000 storage hosts](multi-raft/fleet-scale.md#scope-and-sizing) separa
 | Source of S3 requests | Nominal requests per second before retries | What can change |
 | --- | ---: | --- |
 | Managed pin and head, 250 ms interval | 8,000 for 1,000 hosts | Preserve direct [safety polls](multi-raft/discovery-operations.md#keep-trust-current) |
-| Mixed pin and head, 500 ms for services | 3,984 for listeners plus 32 for managed hosts | [Collect](../../crates/cellule/durability/raft/fleet_catalog/service_observations.rs) listener and renewal checks for 300 ms before I/O. Listeners sleep 200 ms between checks |
+| Mixed pin and head, 500 ms for services | 3,984 for listeners plus 32 for managed hosts | [Collect](../../crates/cellule/durability/raft/fleet_catalog/service_observations.rs) listener and renewal checks for 225 ms before I/O. Listeners sleep 275 ms between checks |
 | Mixed service heartbeats, five-second mean before contention | 199.2 individual PUTs | 32 staggered batches average 6.4 PUTs. Group opted-in confirmation GETs by shard and policy for 4 ms before I/O. Verify each receipt |
 
 These are sizing calculations. Count index pages, receipt reads, retries,

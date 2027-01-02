@@ -158,6 +158,12 @@ fn shard_placement_is_bounded_and_renewals_align() {
         }
     }
     assert!(tiers.iter().all(|n| (1..=ROWS).contains(n)));
+    // Keep room for I/O even when a writer waits the full duration of
+    // both cuts. A fifth staggered cohort can exhaust the RPC slots.
+    let interval = cellule_logic::service_availability::LIFETIME_MS / 3;
+    let four_slots = 4 * interval / SHARDS as u64;
+    let collection = SHARD_COLLECT_MS + 2 * SERVICE_COLLECT_MS;
+    assert!(collection < four_slots);
 }
 
 fn publication() -> (FleetServiceEndpoint, SigningKey) {
