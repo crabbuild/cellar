@@ -160,10 +160,7 @@ caller's original deadline and a bounded retry budget.
    deadline. Reapply the caller's own ownership, membership and activation
    checks at use. A lost mutation response remains ambiguous.
 
-Pool keys include scope, caller permissions, consumer role, service and
-instance, node, boot, process, binding generation, endpoint, protocol and
-credential epoch. Never return a generic application session to a storage
-caller.
+Key pools by scope, caller permissions, role, service, instance, node, boot, process, binding generation, endpoint, protocol and credential epoch. Keep application sessions separate from storage sessions.
 
 | Result | Behavior |
 | --- | --- |
@@ -173,10 +170,7 @@ caller.
 | Replaced, expired, denied or incompatible | Distinguish `Superseded`, `Expired`, `Unauthorized` and `IncompatibleProtocol`. Refuse the affected route |
 | Capacity exhausted or write outcome unknown | Return `Overloaded` for bounded admission failure or `Unconfirmed` for an unresolved write. Reconcile the latter by ID |
 
-Coalesce hints by scope, service and node for active dependencies. Bound each
-watch and include a revision cursor. On overflow or a missed predecessor,
-signal resynchronization and read a fresh snapshot. Independently refresh
-cross-partition dependencies and recheck failed dials with gossip disabled.
+Coalesce hints by scope, service and node. Bound watches and track a revision cursor. On overflow or a missed predecessor, signal resynchronization and read a fresh snapshot. Refresh cross-partition dependencies independently and recheck failed dials with gossip disabled.
 
 ## Integrate the durability modes
 

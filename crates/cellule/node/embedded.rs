@@ -1151,16 +1151,18 @@ impl Node {
                 Ok::<_, anyhow::Error>(adopted.id())
             })
             .await??;
-        self.retire_fleet_services().await;
+        // Adoption is already committed. Keep the host for a withdrawal retry.
+        if let Err(error) = self.retire_fleet_services().await {
+            tracing::warn!(%error, "Fleet service retirement unconfirmed after adoption");
+        }
         Ok(id)
     }
 
-    async fn retire_fleet_services(&mut self) {
+    async fn retire_fleet_services(&mut self) -> anyhow::Result<()> {
         if self.fleet_services.is_some() {
-            if let Err(error) = self.set_fleet_services(None).await {
-                tracing::warn!(%error,"Fleet service retirement unconfirmed");
-            }
+            self.set_fleet_services(None).await?;
         }
+        Ok(())
     }
 
     /// Supervise until the application requests a stop or the node returns a
@@ -1185,10 +1187,19 @@ impl Node {
 
     /// Stop admitting work, request the bounded production drain, then close
     /// and join all remaining domain-owned work without stopping either executor.
+    /// A failed service drain or withdrawal invalidates a graceful stop even
+    /// when the subsequent node drain completes.
     pub async fn shutdown(mut self, mode: ShutdownMode) -> anyhow::Result<NodeOutcome> {
-        self.retire_fleet_services().await;
+        let retirement = self.retire_fleet_services().await;
         let _ = self.command.send(mode);
-        self.finished().await
+        let outcome = self.finished().await?;
+        // Keep the node's original fencing or component failure observable.
+        if matches!(outcome, NodeOutcome::Stopped(_)) {
+            retirement.context("Fleet service retirement failed during shutdown")?;
+        } else if let Err(error) = retirement {
+            tracing::warn!(%error, "Fleet service retirement unconfirmed during node failure");
+        }
+        Ok(outcome)
     }
 
     /// Force closure without claiming a graceful durability proof.

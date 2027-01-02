@@ -259,12 +259,20 @@ async fn fleet_workers_share_a_listener_with_independent_grants_and_drain() -> R
                 "ledger:2"
             );
             assert!(provider.set_service_ready("green", false).await.is_err());
+            // An enable retry also fails while the page is unreadable.
+            // It must not replace the only saved nonce for the live row.
+            assert!(provider.set_service_ready("green", true).await.is_err());
             bucket.put(&key, previous.clone()).await?;
             assert_eq!(
                 call(&client, &caller, Method::GET, "/").await?,
                 "Unavailable"
             );
             provider.set_service_ready("green", false).await?;
+            let (withdrawn, _) = bucket.get(&key).await?.context("withdrawn page")?;
+            let rows: Vec<serde_json::Value> = serde_json::from_slice(&withdrawn)?;
+            ensure!(rows
+                .iter()
+                .all(|row| row["endpoint"]["instance"] != "green"));
             provider.set_service_ready("green", true).await?;
             let (new, _) = bucket
                 .get(&key)

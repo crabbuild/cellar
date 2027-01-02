@@ -168,6 +168,69 @@ async fn generated_clients_follow_lease_only_instances_and_expire_with_the_host(
     result?
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lease_shutdown_joins_node_and_reports_admitted_rpc_drain_timeout() -> Result<()> {
+    let domain = ExecutionDomain::new(tokio::runtime::Handle::current());
+    let result = domain
+        .run(Box::pin(async {
+            let hosts = Platform::new()?;
+            let core = node_fixture::Executor::new("lease-drain")?;
+            let root = hosts.root.path();
+            let bucket = Bucket::open_dev(&root.join("drain.sqlite"))?;
+            let mut orders = leased_node("orders", root, &core, bucket.clone()).await?;
+            let mut inventory = leased_node("inventory", root, &core, bucket).await?;
+            let public = inventory.info().public_address;
+            let tls = super::application::credentials(&hosts.application)?;
+            let pin = tls.fingerprint();
+            let handler = hosts.handler("blocked");
+            let provider = FleetServiceBindings::new(tls)
+                .listen("127.0.0.1:0".parse()?, "localhost")?
+                .export_rpc(
+                    "commerce",
+                    "inventory",
+                    "blocked",
+                    InventoryRegistration::service(handler.clone())?,
+                    [hosts.fingerprint],
+                )?;
+            inventory.set_fleet_services(Some(provider)).await?;
+            let imports = FleetServiceBindings::new(hosts.caller.clone())
+                .import_rpc::<InventoryService>("commerce", "inventory", [pin])?;
+            orders.set_fleet_services(Some(imports)).await?;
+            let client = orders.fleet_service::<InventoryService>("inventory")?;
+            let request = client.reserve_with_timeout(order("hold"), Duration::from_secs(25));
+            let shutdown = async {
+                asyncrt::timeout(TIMEOUT, async {
+                    while handler.calls.load(Ordering::SeqCst) == 0 {
+                        asyncrt::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await?;
+                // Leave the handler blocked beyond the listener's drain budget.
+                let error = Box::pin(inventory.shutdown(ShutdownMode::Handoff))
+                    .await
+                    .unwrap_err();
+                ensure!(
+                    error
+                        .chain()
+                        .any(|e| e.to_string().contains("Fleet service drain timed out")),
+                    "{error:#}"
+                );
+                // The service error must not short-circuit the node join.
+                let _released = tokio::net::TcpListener::bind(public).await?;
+                Ok::<_, anyhow::Error>(())
+            };
+            let (response, retired) = tokio::join!(request, shutdown);
+            retired?;
+            ensure!(response.unwrap_err().outcome() == rpc::EffectOutcome::Unknown);
+            ensure!(handler.calls.load(Ordering::SeqCst) == 1);
+            orders.shutdown(ShutdownMode::Handoff).await?;
+            Ok::<_, anyhow::Error>(())
+        }))
+        .await;
+    domain.shutdown().await;
+    result?
+}
+
 async fn leased_node(
     name: &str,
     root: &Path,

@@ -46,6 +46,7 @@ PARTITION_POLICY = (
     "service_registration::sdk::generated_client_follows_live_scale_out_and_withdrawal",
     "service_registration::sdk::managed_instances_share_one_boot_and_publish_independently",
     "service_registration::sdk::node::generated_clients_follow_lease_only_instances_and_expire_with_the_host",
+    "service_registration::sdk::node::lease_shutdown_joins_node_and_reports_admitted_rpc_drain_timeout",
     "service_registration::sdk::node::workload_policy_renews_rejoins_and_fences_stale_clients",
     "service_registration::sdk::node::workload_group_rotates_both_directions_without_reopening_drained_slots",
     "service_registration::sdk::malformed_frames_backpressure_and_ambiguous_timeout_never_replay",

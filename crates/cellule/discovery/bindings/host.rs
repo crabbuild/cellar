@@ -164,6 +164,15 @@ impl Host {
         Ok(host)
     }
 
+    async fn withdraw_publication(&self, instance: &Instance) -> Result<()> {
+        let prior = instance.published.read().clone();
+        if let Some(row) = prior {
+            self.directory.change(&row, false).await?;
+            instance.published.write().take();
+        }
+        Ok(())
+    }
+
     pub(crate) async fn ready(&self, id: &str, ready: bool) -> Result<()> {
         let instance = self
             .directory
@@ -175,6 +184,9 @@ impl Host {
             if instance.active.load(Ordering::Acquire) {
                 return Ok(());
             }
+            // A cancelled enable or failed withdrawal can leave a live row
+            // behind. Retire that exact nonce before allocating another.
+            self.withdraw_publication(instance).await?;
             let row = instance.endpoint.issue()?;
             // Record the nonce before CAS. Cancellation or a lost response
             // must leave enough information for a subsequent withdrawal.
@@ -185,11 +197,7 @@ impl Host {
             instance.active.store(true, Ordering::Release);
         } else {
             instance.active.store(false, Ordering::Release);
-            let old = instance.published.read().clone();
-            if let Some(old) = old {
-                self.directory.change(&old, false).await?;
-                instance.published.write().take();
-            }
+            self.withdraw_publication(instance).await?;
             // A drained instance has no admitted calls left when this returns.
             let _drain = instance
                 .slots

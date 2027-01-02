@@ -296,15 +296,14 @@ impl Supervisor {
         }
     }
 
-    async fn stop(mut self) -> Result<()> {
+    async fn stop(self) -> Result<()> {
         *self.route.0.write() = Default::default();
-        let withdrawal = Box::pin(self.platform.node.set_fleet_services(None)).await;
         let outcome = Box::pin(self.platform.node.shutdown(ShutdownMode::Handoff)).await?;
         ensure!(
             matches!(outcome,NodeOutcome::Stopped(ref report) if report.ingress_drained && !report.deadline_elapsed && !report.drain_timed_out),
             "workload shutdown did not drain"
         );
-        withdrawal
+        Ok(())
     }
 }
 

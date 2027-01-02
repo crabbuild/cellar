@@ -78,7 +78,7 @@ async fn page_boundaries_preserve_every_boot_and_limit_only_watches() -> anyhow:
                 for _ in 0..n {
                     let choices = selection.select(&catalog, root.unwrap(), n as u32).await?;
                     assert_eq!(choices.len(), ATTEMPTS);
-                    assert!(selection.page.len() <= PAGE + ATTEMPTS - 1);
+                    assert!(selection.page.len() < PAGE + ATTEMPTS);
                     let (node, boot) = choices[0];
                     assert!(seen.insert(node, boot).is_none());
                 }
@@ -123,7 +123,7 @@ async fn bounded_selection_rotates_large_names_and_forgets_replaced_boots() -> a
                 assert_eq!(reference.len(), size);
                 for ordinal in 0..size {
                     let candidates = cursor.select(&catalog, hash, size as u32).await?;
-                    assert!(cursor.page.len() <= PAGE + ATTEMPTS - 1);
+                    assert!(cursor.page.len() < PAGE + ATTEMPTS);
                     assert_eq!(candidates.len(), ATTEMPTS);
                     for (offset, pair) in candidates.iter().enumerate() {
                         assert_eq!(*pair, reference[(ordinal + offset) % size]);
