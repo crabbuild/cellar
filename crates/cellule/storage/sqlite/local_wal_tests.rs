@@ -51,6 +51,39 @@ async fn local_writer_backfills_and_keeps_sqlite_fallback() -> anyhow::Result<()
 }
 
 #[test]
+fn partially_copied_log_still_approaches_the_writer_threshold() -> anyhow::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("cell.sqlite");
+    let path = path.to_str().unwrap();
+    let db = writer(path)?;
+    db.execute_batch(WRITE)?;
+    let reader = Connection::open(path)?;
+    reader.execute_batch("BEGIN; SELECT count(*) FROM chunks;")?;
+    db.execute_batch("INSERT INTO chunks VALUES(zeroblob(320000))")?;
+
+    // The reader lets SQLite copy the first large write but pins the
+    // start of the log. A small tail can still push the writer over 1000.
+    let (frames, copied) = db.query_row("PRAGMA main.wal_checkpoint(PASSIVE)", [], |r| {
+        Ok((r.get::<_, i32>(1)?, r.get::<_, i32>(2)?))
+    })?;
+    assert!((super::START..1000).contains(&frames));
+    assert!(copied >= super::START);
+    assert!((1..super::START).contains(&(frames - copied)));
+    assert!(due(&db));
+    assert_eq!(
+        reader.query_row("SELECT count(*) FROM chunks", [], |r| r.get::<_, i32>(0))?,
+        1
+    );
+    reader.execute_batch("COMMIT")?;
+    assert!(due(&db));
+    passive(path)?;
+    assert!(!due(&db));
+    db.execute_batch("INSERT INTO chunks VALUES(zeroblob(4096))")?;
+    assert!(!due(&db));
+    Ok(())
+}
+
+#[test]
 fn reader_and_open_transaction_are_never_forced() -> anyhow::Result<()> {
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("cell.sqlite");

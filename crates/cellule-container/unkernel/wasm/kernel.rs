@@ -565,7 +565,7 @@ impl Image {
                 let key = hex::encode(Sha256::digest(include_bytes!("compact.rs")));
                 path.with_extension(format!("compact-{key}.wasm"))
             } else if compute {
-                let key = hex::encode(Sha256::digest(include_bytes!("jit_stubs.rs")));
+                let key = super::jit_stubs::cache_key();
                 path.with_extension(format!("compute-{key}.wasm"))
             } else {
                 path

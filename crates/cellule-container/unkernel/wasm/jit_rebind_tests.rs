@@ -225,6 +225,7 @@ async fn exercise(fast: bool, linked: bool) -> Result<()> {
                 .try_acquire_many_owned(VM_REBINDINGS as u32)?;
             assert_eq!(call.call_async(&mut second, args).await?, -1);
             assert_eq!(settings.stats().binding_limit, 1);
+            assert_eq!(remaining.get(&mut second).unwrap_i32(), 0);
             drop(held);
         }
         // The initial binding and later calls must both see live VM memory.
@@ -235,6 +236,7 @@ async fn exercise(fast: bool, linked: bool) -> Result<()> {
                 10 + n + i64::from(byte)
             );
         }
+        assert_eq!(remaining.get(&mut second).unwrap_i32(), 0);
         assert_eq!(settings.stats().rebound, settings.stats().installed);
     }
     // A second boot shares the kernel and aggregate statistics only.
