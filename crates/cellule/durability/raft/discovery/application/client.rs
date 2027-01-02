@@ -15,6 +15,7 @@ use tokio_rustls::{client::TlsStream, TlsConnector};
 /// A single application assignment. Never pool this stream or use it as a
 /// storage peer. The owning protocol still authenticates individual calls.
 pub struct FleetServiceConnection {
+    pub(crate) assignment: Option<crate::discovery::routing::Assignment>,
     pub endpoint: FleetServiceEndpoint,
     pub stream: TlsStream<TcpStream>,
 }
@@ -229,6 +230,7 @@ impl FleetServiceResolver {
             return Err(Error::Expired);
         }
         Ok(FleetServiceConnection {
+            assignment: None,
             endpoint: current.endpoint,
             stream,
         })

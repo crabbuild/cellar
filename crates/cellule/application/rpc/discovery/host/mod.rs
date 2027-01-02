@@ -3,6 +3,7 @@
 //! Host-owned enrollment. The deployment supplies a durable grant, journals,
 //! concrete gossip address and issuer. Service code cannot mint a grant.
 use super::*;
+use crate::discovery::routing::{Router, ServiceRouting};
 use crate::raft::{
     discovery::{
         FleetServiceApplication, FleetServiceBoot, FleetServiceEnrollment, FleetServiceIssue,
@@ -108,6 +109,8 @@ type Requirement = fn(&str, &str) -> Result<Required>;
 
 /// Declarative configuration for one service and its authorized dependencies.
 pub struct CelluleBuilder {
+    labels: BTreeMap<String, String>,
+    routing: ServiceRouting,
     fleet: Fleet,
     ingress: Option<Arc<dyn crate::raft::discovery::ServiceIngress>>,
     namespace: String,
@@ -123,6 +126,9 @@ pub struct CelluleBuilder {
 /// An embedded service. Stop with [Self::shutdown] before closing its
 /// execution domain. Dropping the handle signals stop without a receipt.
 pub struct Cellule {
+    namespace: String,
+    labels: BTreeMap<String, String>,
+    lease: Option<LeaseRoute>,
     group: Option<Arc<group::Installed>>,
     directory: Arc<ServiceDirectory>,
     ready: watch::Sender<bool>,
@@ -133,8 +139,55 @@ pub struct Cellule {
 }
 
 impl Cellule {
+    pub(crate) fn observation(&self) -> crate::fleet::management::ServiceObservation {
+        use crate::fleet::management::{ServiceInstance, ServiceObservation};
+        let boot = self.boot();
+        let fresh = boot.as_ref().is_some_and(|boot| {
+            boot.page(None, 1)
+                .ok()
+                .flatten()
+                .is_some_and(|page| page.fresh)
+        });
+        let lease = self.lease.as_ref().and_then(LeaseRoute::upgrade);
+        let accepting = *self.ready.borrow() && !self.stop.is_closed();
+        let instances = self
+            .labels
+            .iter()
+            .map(|(id, label)| {
+                let published = if self.lease.is_some() {
+                    lease.as_ref().is_some_and(|host| host.published(id))
+                } else {
+                    fresh
+                        && boot.as_ref().is_some_and(|boot| {
+                            self.group
+                                .as_ref()
+                                .is_none_or(|group| group.published(id, boot))
+                        })
+                };
+                ServiceInstance {
+                    service: label.clone(),
+                    ready: accepting && published,
+                }
+            })
+            .collect();
+        let dependencies = self
+            .directory
+            .dependencies
+            .iter()
+            .map(|(label, dep)| (label.clone(), dep.router().map(|router| router.counts())))
+            .collect();
+        ServiceObservation {
+            namespace: self.namespace.clone(),
+            managed: self.lease.is_none(),
+            instances,
+            dependencies,
+        }
+    }
+
     pub fn builder(fleet: Fleet) -> CelluleBuilder {
         CelluleBuilder {
+            labels: Default::default(),
+            routing: Default::default(),
             fleet,
             ingress: None,
             namespace: String::new(),
@@ -200,6 +253,12 @@ impl Cellule {
 }
 
 impl CelluleBuilder {
+    /// Apply the same policy with independent state for each dependency.
+    pub fn routing(mut self, policy: ServiceRouting) -> Self {
+        self.routing = policy;
+        self
+    }
+
     pub fn namespace(mut self, label: impl Into<String>) -> Self {
         self.namespace = label.into();
         self
@@ -305,7 +364,8 @@ impl CelluleBuilder {
     }
 
     /// Enroll all declared instances under one authorized discovery boot.
-    pub async fn start_group(self, services: ServiceGroup) -> Result<Cellule> {
+    pub async fn start_group(mut self, mut services: ServiceGroup) -> Result<Cellule> {
+        self.labels = std::mem::take(&mut services.labels);
         let digest = services.manifest().capability_digest();
         let catalog = match &self.fleet.source {
             Source::Catalog(managed) => &managed.catalog,
@@ -336,8 +396,10 @@ impl CelluleBuilder {
 
     /// Start the platform-selected enrollment and wait for publication.
     /// The ordinary Fleet instance ID is "default".
-    pub async fn start<T: ServiceApi>(self, router: ServiceRouter<T>) -> Result<Cellule> {
+    pub async fn start<T: ServiceApi>(mut self, router: ServiceRouter<T>) -> Result<Cellule> {
         let name = Service::<T>::identity(&self.namespace, &self.service, &router.contract)?;
+        self.labels
+            .insert("default".to_owned(), self.service.clone());
         let digest = name.capability_digest();
         let router = router.dispatch()?;
         #[cfg(not(cellule_internal_tests))]
@@ -411,6 +473,11 @@ impl CelluleBuilder {
         }
         for declare in self.dependencies {
             declare(&mut dependencies, &catalog, &self.namespace, limit)?;
+        }
+        for dependency in dependencies.dependencies.values_mut() {
+            if let Route::Catalog(service, _) = &mut dependency.resolver {
+                service.router = Router::new(&self.routing);
+            }
         }
         let dependencies = Arc::new(dependencies);
         let handlers = dependencies.clone();
@@ -488,6 +555,9 @@ impl CelluleBuilder {
             .await
         })?;
         let app = Cellule {
+            namespace: self.namespace,
+            labels: self.labels,
+            lease: None,
             #[cfg(not(cellule_internal_tests))]
             control: None,
             group,

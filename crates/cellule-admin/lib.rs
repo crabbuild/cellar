@@ -66,6 +66,7 @@ pub fn router(console: Console) -> Result<Router> {
     }
     let state = Arc::new(console);
     let api = Router::new()
+        .route("/fleets/{fleet}/services", get(api::services))
         .route("/fleets/{fleet}/raft/discovery", get(raft::discovery))
         .route("/fleets/{fleet}/raft/discovery/mode", post(raft::discovery_mode).layer(DefaultBodyLimit::max(4096)))
         .route("/fleets/{fleet}/raft/discovery/metrics", get(raft::discovery_metrics))

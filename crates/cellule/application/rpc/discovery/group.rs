@@ -89,6 +89,7 @@ impl ServiceManifest {
 /// Typed routers sharing one journal, boot, heartbeat, TLS listener and
 /// Foca participant. A caller still selects a single service contract.
 pub struct ServiceGroup {
+    pub(super) labels: BTreeMap<String, String>,
     pub(super) manifest: ServiceManifest,
     handlers: BTreeMap<String, Dispatch>,
 }
@@ -96,6 +97,7 @@ pub struct ServiceGroup {
 impl ServiceGroup {
     pub fn new(namespace: impl Into<String>) -> Self {
         Self {
+            labels: Default::default(),
             manifest: ServiceManifest::new(namespace),
             handlers: BTreeMap::new(),
         }
@@ -109,6 +111,7 @@ impl ServiceGroup {
     ) -> anyhow::Result<Self> {
         self.manifest = self.manifest.instance::<T>(label, id)?;
         self.handlers.insert(id.to_owned(), router.dispatch()?);
+        self.labels.insert(id.to_owned(), label.to_owned());
         Ok(self)
     }
 
@@ -188,6 +191,14 @@ pub(super) struct Installed {
 }
 
 impl Installed {
+    pub(super) fn published(&self, id: &str, boot: &FleetServiceBoot) -> bool {
+        self.instances.get(id).is_some_and(|member| {
+            member.active.read().as_ref().is_some_and(|(_, endpoint)| {
+                endpoint.boot == boot.boot && endpoint.process == boot.process
+            })
+        })
+    }
+
     pub(super) async fn publish(&self, endpoint: FleetServiceEndpoint) -> anyhow::Result<()> {
         ensure!(
             endpoint.capability_digest == self.digest,
@@ -330,13 +341,11 @@ impl Selection {
             .run(async {
                 asyncrt::timeout(timeout, async {
                     let start = self.cursor.fetch_add(1, Ordering::Relaxed);
-                    let mut tried = std::collections::BTreeSet::new();
+                    let mut tried = Vec::new();
                     for _ in 0..8 {
                         let mut connection =
-                            Box::pin(resolver.connect_observed(timeout, observer)).await?;
-                        if !tried.insert((connection.endpoint.node, connection.endpoint.boot)) {
-                            break;
-                        }
+                            Box::pin(resolver.connect_observed(timeout, observer, &tried)).await?;
+                        tried.push((connection.endpoint.node, connection.endpoint.boot));
                         for offset in 0..self.ids.len() {
                             let id = &self.ids[start.wrapping_add(offset) % self.ids.len()];
                             let Some(record) = self

@@ -141,6 +141,7 @@ pub(super) async fn preflight(
 }
 
 type Permits = (
+    crate::discovery::routing::Assignment,
     tokio::sync::OwnedSemaphorePermit,
     tokio::sync::OwnedSemaphorePermit,
 );
@@ -190,36 +191,68 @@ impl Directory {
     pub(crate) async fn assignment(&self, target: &str) -> Result<Assignment> {
         self.check()?;
         let import = self.imports.get(target).ok_or(Error::Unavailable)?;
-        let permits = (
-            self.calls
-                .clone()
-                .try_acquire_owned()
-                .map_err(|_| Error::Overloaded)?,
-            import
-                .calls
-                .clone()
-                .try_acquire_owned()
-                .map_err(|_| Error::Overloaded)?,
-        );
+        use crate::discovery::routing::Refusal;
+        let acquire = |calls: &Arc<Semaphore>| {
+            calls.clone().try_acquire_owned().map_err(|_| {
+                import.router.reject();
+                Error::Overloaded
+            })
+        };
+        let global = acquire(&self.calls)?;
+        let dependency = acquire(&import.calls)?;
         let start = import.turn.fetch_add(1, Ordering::Relaxed);
         let mut attempts = 0;
         let mut budget = 24;
+        let mut busy = false;
+        let mut sample = Vec::new();
         for offset in 0..authority::SHARDS {
             let shard = start.wrapping_add(offset) % authority::SHARDS;
-            let Ok(page) = import.page(&self.bucket, shard, &mut budget).await else {
+            if let Ok(page) = import.page(&self.bucket, shard, &mut budget).await {
+                sample.extend(page);
+            }
+            // With locality enabled compare across the bounded sample of
+            // shards. Otherwise keep the one-page fast path and rotate roots.
+            if import.router.affinity() && offset + 1 < authority::SHARDS && budget > 0 {
                 continue;
-            };
-            for row in page {
-                ensure!(attempts < 8, Error::Unavailable);
+            }
+            sample.sort_by_cached_key(|row| {
+                import
+                    .router
+                    .rank(&row.endpoint.process.node, row.routing_key())
+            });
+            for row in sample.drain(..) {
+                let mut assignment =
+                    match import.router.admit(row.routing_key(), asyncrt::mono_ms()) {
+                        Ok(assignment) => assignment,
+                        Err(Refusal::Busy) => {
+                            busy = true;
+                            continue;
+                        }
+                        Err(Refusal::Open) => continue,
+                    };
                 attempts += 1;
                 if let Ok(Ok(stream)) =
                     asyncrt::timeout(Duration::from_secs(1), self.connect(&row)).await
                 {
-                    return Ok(Assignment { stream, permits });
+                    assignment.verified();
+                    return Ok(Assignment {
+                        stream,
+                        permits: (assignment, global, dependency),
+                    });
                 }
+                assignment.failed(asyncrt::mono_ms());
+                ensure!(attempts < 8, Error::Unavailable);
+            }
+            if budget == 0 {
+                break;
             }
         }
-        Err(Error::Unavailable.into())
+        Err(if busy {
+            Error::Overloaded
+        } else {
+            Error::Unavailable
+        }
+        .into())
     }
 
     async fn exchange(

@@ -49,6 +49,15 @@ struct Dependency {
     calls: Arc<Semaphore>,
 }
 
+impl Dependency {
+    fn router(&self) -> Option<crate::discovery::routing::Router> {
+        match &self.resolver {
+            Route::Catalog(service, _) => Some(service.router.clone()),
+            Route::Lease(host, target) => host.upgrade()?.router(target).cloned(),
+        }
+    }
+}
+
 #[derive(Clone)]
 enum Route {
     Catalog(FleetNamedService, Option<group::Selection>),
@@ -238,7 +247,7 @@ impl<T: ServiceApi> Service<T> {
         let connection = if let Some(selection) = selection {
             Box::pin(selection.connect(resolver, boot.as_ref(), timeout)).await?
         } else {
-            Box::pin(resolver.connect_observed(timeout, boot.as_ref())).await?
+            Box::pin(resolver.connect_observed(timeout, boot.as_ref(), &[])).await?
         };
         live()?;
         Ok(connection)

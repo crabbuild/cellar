@@ -7,6 +7,26 @@ use cellule_native::cell_id;
 pub use cellule_native::cell_id::Id;
 use cellule_native::clone::{encode_with_limits, Limits, Object, StructuredValue, Value};
 
+/// Implemented by generated cell clients. Binding creates an invocation-scoped
+/// client and performs no network operation.
+pub trait CellApi: Sized {
+    fn bind_cell(context: &Context, binding: &str, name: &str) -> Result<Self, rpc::Failure>;
+}
+
+/// A reference to one named business entity. Each generated method enters
+/// the normal cell dispatcher, which resolves the owner or Raft leader and
+/// checks the invocation and authority fences. No endpoint is cached here.
+#[derive(Clone)]
+pub struct CellRef<T>(T);
+
+impl<T> std::ops::Deref for CellRef<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
 /// A configured cell namespace. Equal business names address the same cell
 /// across instances, restarts and nodes using the existing namespace protocol.
 #[derive(Clone, Debug)]
@@ -337,6 +357,16 @@ impl Stub {
 }
 
 impl Context {
+    /// Bind a generated client to a name in a declared namespace. Calls are
+    /// scoped to this invocation and never implicitly replay a lost mutation.
+    pub fn cell_ref<T: CellApi>(
+        &self,
+        binding: &str,
+        name: &str,
+    ) -> Result<CellRef<T>, rpc::Failure> {
+        T::bind_cell(self, binding, name).map(CellRef)
+    }
+
     /// Resolve a declared business cell binding in the current invocation.
     /// Retain its stubs between turns and pass each turn's context when calling.
     ///

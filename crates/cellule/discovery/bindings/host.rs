@@ -19,7 +19,8 @@ impl Host {
         bucket: Bucket,
         app: AppHandle,
         config: FleetServiceBindings,
-    ) -> Result<Self> {
+        pending: &mut Option<Self>,
+    ) -> Result<()> {
         let generation = app
             .runtime
             .as_ref()
@@ -62,6 +63,11 @@ impl Host {
             imports.insert(
                 target.clone(),
                 Import {
+                    router: config
+                        .routers
+                        .get(&target)
+                        .cloned()
+                        .unwrap_or_else(|| crate::discovery::routing::Router::new(&config.routing)),
                     scope: scope(&target),
                     providers,
                     calls: Arc::new(Semaphore::new(outbound)),
@@ -136,21 +142,20 @@ impl Host {
         let services = Arc::new(rpc::ServiceDirectory::leased(
             owner, &directory, config.rpc, outbound,
         )?);
-        let mut host = Host {
+        // Keep the nonces on the node even if publication or cleanup is
+        // cancelled. Only a fully started host becomes available to callers.
+        let host = pending.insert(Host {
             services: services.clone(),
             _lifetime: lifetime,
             directory: directory.clone(),
             stop,
             task: None,
-        };
+        });
         for id in directory.instances.keys() {
             if config.disabled.contains(id) {
                 continue;
             }
-            if let Err(error) = host.ready(id, true).await {
-                let _ = host.withdraw().await;
-                return Err(error);
-            }
+            host.ready(id, true).await?;
         }
         if let Some(listener) = socket {
             let owner = directory.clone();
@@ -161,7 +166,7 @@ impl Host {
             })?);
         }
         *generation.fleet_services.write() = Arc::downgrade(&directory);
-        Ok(host)
+        Ok(())
     }
 
     async fn withdraw_publication(&self, instance: &Instance) -> Result<()> {

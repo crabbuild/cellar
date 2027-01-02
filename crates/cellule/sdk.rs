@@ -159,6 +159,7 @@ pub use crate::application::cell_bindings::{
     CallError as CellBindingCallError, EnrollmentCallError as CellBindingEnrollmentError,
     EnrollmentReconciliationError as CellBindingEnrollmentReconciliationError,
 };
+pub use crate::application::cells::{CellApi, CellRef};
 pub use crate::application::consensus::{
     CellVersionObservation, CommandContext, OperationContract, OperationKind, QueryContext,
     RaftClass, RegistrationError,
@@ -200,6 +201,7 @@ pub use crate::deploy::{
 pub use crate::discovery::bindings::{
     FleetBindingError, FleetServiceBindings, FleetServiceTarget, WorkloadPeers,
 };
+pub use crate::discovery::routing::ServiceRouting;
 pub use crate::engine_api::{
     Compat, HttpChunkStream, HttpResponse, HttpResponseWebSocket, ModuleSource, QueueBinding,
     RequestBody, RpcData, SharedWebSocket, WorkerConfigOptions, WorkflowBinding, WsTarget,

@@ -95,6 +95,13 @@ async def add(ctx):
 [Typed RPC](../../docs/design/typed-rpc.md) shows how to register a service, and how
 to handle failures and retries.
 
+Rust callers can bind a generated cell client to a business name.
+`let counter = context.cell_ref::<CounterClient>("COUNTERS", "alice")?;`
+returns a `CellRef<CounterClient>` scoped to the current invocation.
+Each method resolves ownership or the Raft leader through the declared
+namespace. Deadlines and durability checks still apply. A lost response
+never triggers automatic replay.
+
 ## Call a named service from Rust
 
 Generate both sides from the same descriptor with `--discovery`. For
@@ -138,6 +145,15 @@ Start waits for publication. Keep the outer domain alive until shutdown. Each
 unary call gets a new verified connection. The default timeout is three seconds.
 Use `reserve_with_timeout` to set a deadline from one millisecond to one minute.
 Calls share a per-dependency limit and fail fast on overload.
+
+Set `CelluleBuilder::routing` with [ServiceRouting](../../crates/cellule/discovery/routing.rs).
+- `prefer_zone` takes Fleet names or lowercase hex catalog node IDs. Selection
+  favors the least busy local publication in a bounded sample, rotating ties.
+  Busy or isolated candidates can yield to another zone.
+- `per_endpoint` caps concurrent assignments per publication. Hold the entire
+  connection during use. Three failed dials normally open a circuit for five
+  seconds, followed by a single probe. Use `circuit_breaker` to tune both
+  settings. Application errors do not trip circuits.
 
 Once dispatch may have begun, a missing response leaves the outcome unknown. Reconcile
 by business request ID before resubmission. The handler owns authorization,

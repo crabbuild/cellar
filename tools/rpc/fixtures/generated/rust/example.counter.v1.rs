@@ -140,6 +140,16 @@ pub struct CounterClient {
     inner: ::cellule::sdk::rpc::Client,
 }
 
+impl ::cellule::sdk::CellApi for CounterClient {
+    fn bind_cell(
+        context: &::cellule::sdk::Context,
+        binding: &str,
+        name: &str,
+    ) -> Result<Self, ::cellule::sdk::rpc::Failure> {
+        Self::bind(context, binding, name)
+    }
+}
+
 impl CounterClient {
     pub fn bind(
         context: &::cellule::sdk::Context,

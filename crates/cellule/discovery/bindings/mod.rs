@@ -75,6 +75,8 @@ struct Export {
 /// Host-only grants for one deployment generation. A single application TLS
 /// listener serves all exported instances independently of the Foca listener.
 pub struct FleetServiceBindings {
+    routing: super::routing::ServiceRouting,
+    pub(crate) routers: BTreeMap<String, super::routing::Router>,
     split_depth: usize,
     credentials: FleetServiceCredentials,
     listener: Option<(SocketAddr, String)>,
@@ -156,9 +158,17 @@ impl WorkloadPeers {
 }
 
 impl FleetServiceBindings {
+    /// Apply a separate routing budget to each imported service.
+    pub fn routing(mut self, policy: super::routing::ServiceRouting) -> Self {
+        self.routing = policy;
+        self
+    }
+
     pub fn new(credentials: FleetServiceCredentials) -> Self {
         Self {
             credentials,
+            routing: Default::default(),
+            routers: Default::default(),
             split_depth: authority::MAX_DEPTH,
             listener: None,
             advertise: None,
@@ -353,6 +363,7 @@ struct Instance {
 }
 
 struct Import {
+    router: super::routing::Router,
     scope: Pin,
     providers: WorkloadPeers,
     calls: Arc<Semaphore>,
@@ -384,6 +395,18 @@ pub(crate) struct Directory {
 }
 
 impl Directory {
+    pub(crate) fn published(&self, id: &str) -> bool {
+        !self.closed.load(Ordering::Acquire)
+            && self
+                .instances
+                .get(id)
+                .is_some_and(|i| i.active.load(Ordering::Acquire))
+    }
+
+    pub(crate) fn router(&self, target: &str) -> Option<&super::routing::Router> {
+        self.imports.get(target).map(|import| &import.router)
+    }
+
     fn check(&self) -> Result<()> {
         ensure!(
             !self.closed.load(Ordering::Acquire),
