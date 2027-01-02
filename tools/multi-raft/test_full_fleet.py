@@ -7,6 +7,33 @@ import full_fleet
 
 
 class FleetTraffic(unittest.TestCase):
+    def test_history_accounts_for_clean_conflicts_but_no_unknown_outcomes(self):
+        history = dict(objects=32, min_versions=2, versions=81, current_bytes=1500, historical_bytes=3021)
+        puts = dict(puts=83, conditional_puts=83, conflicts=2, confirmed_puts=81,
+                    attempted_write_bytes=4638, confirmed_write_bytes=4521, rejected_write_bytes=117)
+        full_fleet.reconcile_history(history, puts)
+        clean = puts | dict(puts=81, conditional_puts=81, conflicts=0, attempted_write_bytes=4521,
+                            rejected_write_bytes=0)
+        full_fleet.reconcile_history(history, clean)
+        for key, value in (("objects", 31), ("min_versions", 1), ("versions", 83),
+                           ("versions", 80), ("current_bytes", 1617), ("historical_bytes", 3020)):
+            with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                full_fleet.reconcile_history(history | {key: value}, puts)
+        for key, value in (("puts", 84), ("conditional_puts", 82), ("conflicts", 1),
+                           ("confirmed_puts", 80), ("confirmed_write_bytes", 4520),
+                           ("rejected_write_bytes", 0), ("attempted_write_bytes", 4637),
+                           ("conflicts", True), ("confirmed_puts", -1)):
+            with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                full_fleet.reconcile_history(history, puts | {key: value})
+        for bad in (clean | dict(puts=82, conditional_puts=82, cancelled=1),
+                    clean | dict(puts=82, conditional_puts=82, failures=1),
+                    clean | dict(rejected_write_bytes=1, attempted_write_bytes=4522),
+                    puts | dict(confirmed_puts=82, conflicts=1),
+                    puts | dict(confirmed_write_bytes=4520, rejected_write_bytes=118),
+                    {k: v for k, v in puts.items() if k != "rejected_write_bytes"}):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                full_fleet.reconcile_history(history, bad)
+
     @staticmethod
     def sample(label):
         phases = dict(resolve=0, confirm=0, admit=0)

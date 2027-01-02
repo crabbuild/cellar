@@ -112,6 +112,7 @@ LIBRARY = (
     "raft::fleet_catalog::service_batches::tests::original_proofs_are_scoped_to_one_read_and_version",
     "raft::fleet_catalog::service_batches::tests::only_the_exact_head_can_reuse_verified_publications",
     "bucket::traffic::meters_distinguish_contention_from_failure_and_cancellation",
+    "bucket::traffic::rejected_heartbeat_keeps_attempt_cost_without_a_version",
     "raft::fleet_catalog::service_batches::tests::completed_or_abandoned_turn_cannot_flush_the_next_cohort",
     "raft::fleet_catalog::service_batches::tests::writer_timeout_is_retryable_only_for_valid_heartbeat_windows",
     "raft::fleet_catalog::service_batches::tests::duplicate_submissions_reconcile_without_admitting_two_rows",

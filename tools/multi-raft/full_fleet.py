@@ -6,6 +6,8 @@ Build the optimized library test binary using the discovery-scale workflow
 profile and cargo test --locked -p cellule --lib --no-run. Pass its executable
 as --binary. Use a new --output directory outside the repository for each run.
 HTTP counts include background requests, misses and conditional failures.
+After shutdown, reconcile successful writes with retained versions and bytes.
+Clean conditional rejections still count against request and payload budgets.
 Each serial admission ends at its first verified application response. At
 --rate 1000, 100 callers send hot bursts of 20 or evenly spaced uniform calls.
 Use --idle-reads-under 100 and --assignment-reads-per-thousand-under 50 to
@@ -183,6 +185,30 @@ def check_idle_budget(idle, limit):
         raise ValueError(f"Expected idle reads/s below {limit}, saw {reads} reads in {idle['elapsed_ms']} ms")
 
 
+def reconcile_history(history, attempts):
+    """Count every PUT. Only a definite CAS rejection explains an absent version."""
+    client = ("puts", "conditional_puts", "conflicts", "confirmed_puts",
+              "attempted_write_bytes", "confirmed_write_bytes", "rejected_write_bytes")
+    provider = ("objects", "min_versions", "versions", "current_bytes", "historical_bytes")
+    for record, fields in ((attempts, client), (history, provider)):
+        if not isinstance(record, dict) or any(type(record.get(k)) is not int or record[k] < 0 for k in fields):
+            raise ValueError("Missing or invalid heartbeat accounting")
+    if (history["objects"] != 32 or history["min_versions"] < 2
+            or history["versions"] < history["objects"] * history["min_versions"]
+            or history["current_bytes"] < history["objects"]
+            or history["historical_bytes"] < history["versions"] - history["objects"]):
+        raise ValueError("Incomplete provider heartbeat history")
+    if (attempts["conditional_puts"] != attempts["puts"]
+            or attempts["puts"] != attempts["confirmed_puts"] + attempts["conflicts"]
+            or attempts["attempted_write_bytes"] != attempts["confirmed_write_bytes"] + attempts["rejected_write_bytes"]
+            or attempts["rejected_write_bytes"] < attempts["conflicts"]
+            or (not attempts["conflicts"] and attempts["rejected_write_bytes"])):
+        raise ValueError("Unresolved heartbeat PUT outcomes or payloads")
+    if (history["versions"] != attempts["confirmed_puts"]
+            or history["current_bytes"] + history["historical_bytes"] != attempts["confirmed_write_bytes"]):
+        raise ValueError("Provider heartbeat history differs from confirmed PUTs or bytes")
+
+
 def address():
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
@@ -253,15 +279,16 @@ def run(binary, out, rate, work, version_all=False, production_archive=False, *,
         history = store_probe.version_inventory(endpoint, history_bucket, access, secret, base + "availability-batches/")
         [traffic] = [json.loads(s[len(CLOSED):]) for s in trace.splitlines() if s.startswith(CLOSED)]
         attempts = traffic["batches"]
-        if (history["objects"] != 32 or history["min_versions"] < 2
-                or history["versions"] != attempts["conditional_puts"]
-                or history["current_bytes"] + history["historical_bytes"] != attempts["attempted_write_bytes"]):
-            raise ValueError("Provider heartbeat versions differ from the client counters")
+        # The disposable provider is removed even on failure. Preserve both
+        # sides of the audit without retaining bucket names or credentials.
+        audit = dict(history=history, attempts=attempts)
+        (out / "heartbeat-audit.json").write_text(json.dumps(audit, indent=2) + "\n")
+        reconcile_history(history, attempts)
         with binary.open("rb") as test:
             digest = hashlib.file_digest(test, "sha256").hexdigest()
         report = dict(binary_sha256=digest, version_all=version_all, backend=subprocess.check_output(
             ["rustfs", "--version"], text=True).splitlines()[0], checks=checks, history=history,
-            clock=clock, seconds=elapsed, registration=joins, samples=rows)
+            heartbeat_attempts=attempts, clock=clock, seconds=elapsed, registration=joins, samples=rows)
         if rejoin or interrupted:
             report["rejoin"] = recovery
         (out / "report.json").write_text(json.dumps(report, indent=2) + "\n")
