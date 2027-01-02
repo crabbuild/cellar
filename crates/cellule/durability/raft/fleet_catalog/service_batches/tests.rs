@@ -158,6 +158,12 @@ fn shard_placement_is_bounded_and_renewals_align() {
         }
     }
     assert!(tiers.iter().all(|n| (1..=ROWS).contains(n)));
+    // Keep room for I/O even when a writer waits the full duration of
+    // both cuts. A fifth staggered cohort can exhaust the RPC slots.
+    let interval = cellule_logic::service_availability::LIFETIME_MS / 3;
+    let four_slots = 4 * interval / SHARDS as u64;
+    let collection = SHARD_COLLECT_MS + 2 * SERVICE_COLLECT_MS;
+    assert!(collection < four_slots);
 }
 
 fn publication() -> (FleetServiceEndpoint, SigningKey) {
@@ -353,6 +359,80 @@ fn pending(n: u8, deadline: u64) -> (Pending, oneshot::Receiver<Result<Receipt>>
         },
         rx,
     )
+}
+
+#[test]
+fn only_exact_live_successors_can_skip_the_preflight_get() -> anyhow::Result<()> {
+    use cellule_logic::service_availability::Sample;
+    let (endpoint, key) = publication();
+    let grant = endpoint.batch.unwrap();
+    let first = Heartbeat {
+        catalog: endpoint.catalog,
+        node: endpoint.node.bytes(),
+        boot: endpoint.boot.bytes(),
+        process: endpoint.process.bytes(),
+        issued: 100_000,
+        sequence: 1,
+        predecessor_expiry: 0,
+    };
+    let pulse = Pulse::signed(first.clone(), None, grant, &key)?;
+    let previous = hex::encode(pulse.op.id()?);
+    let mut batch = batch();
+    batch.shard = grant.shard;
+    batch.rows.push(Row {
+        pulse: pulse.clone(),
+        origin: None,
+    });
+    let mut base = RenewalBase {
+        committed: Committed {
+            batch: Arc::new(batch),
+            modified: first.issued,
+            version: "v1".into(),
+            token: "etag1".into(),
+        },
+        start: Sample {
+            wall: first.issued,
+            mono: 10,
+        },
+    };
+    let (mut p, _rx) = pending(1, u64::MAX);
+    p.grant = grant;
+    let now = Sample {
+        wall: first.issued + 5_000,
+        mono: 5_010,
+    };
+    let next = Heartbeat {
+        issued: now.wall,
+        sequence: 2,
+        predecessor_expiry: first.window().expiry().unwrap(),
+        ..first
+    };
+    let renewal = Pulse::signed(next, Some(previous), grant, &key)?;
+    p.pulse = renewal.clone();
+    let covers = |p: &Pending, now| base.covers(std::slice::from_ref(p), now);
+    assert!(covers(&p, now));
+    assert!(!covers(
+        &p,
+        Sample {
+            wall: now.wall + 9_500,
+            ..now
+        }
+    ));
+    assert!(!covers(&p, Sample { mono: 9, ..now }));
+    p.pulse.op.body.boot = [9; 16];
+    assert!(!covers(&p, now));
+    p.pulse = renewal.clone();
+    p.pulse.op.predecessor = Some("wrong".into());
+    assert!(!covers(&p, now));
+    p.pulse = pulse;
+    assert!(!covers(&p, now));
+    p.pulse = renewal;
+    let (other, _rx) = pending(2, u64::MAX);
+    let cohort = [p, other];
+    assert!(!base.covers(&cohort, now));
+    Arc::make_mut(&mut base.committed.batch).rows[0].origin = Some("old".into());
+    assert!(!base.covers(&cohort[..1], now));
+    Ok(())
 }
 
 #[test]
@@ -734,7 +814,7 @@ impl FleetCatalog {
                 boot: endpoint.boot.bytes(),
                 process: endpoint.process.bytes(),
                 sequence: 1,
-                issued: 10_000,
+                issued: sample().wall,
                 predecessor_expiry: 0,
             },
             None,
@@ -778,6 +858,25 @@ impl FleetCatalog {
         let after = self.object_traffic().batches;
         assert_eq!(after.historical_gets - before.historical_gets, 1);
         assert_eq!(after.historical_heads - before.historical_heads, 1);
+        // A grant can use the exact version just observed, including
+        // its own clock samples. A carried revision supplies neither.
+        let slot = &self.inner.heartbeat_io.originals[usize::from(grant.shard)];
+        let observed = slot.lock().as_ref().unwrap().start;
+        for _ in 0..2 {
+            let (receipt, start) = self.granted_receipt(&endpoint, grant).await?;
+            assert_eq!(receipt.unwrap().modified, first.modified);
+            assert_eq!(observed, start);
+        }
+        let warm = self.object_traffic().batches;
+        assert_eq!((warm.heads, warm.gets), (after.heads, after.gets));
+        // A clock sample outside the original window forces a fresh
+        // current and original check even when the version IDs match.
+        slot.lock().as_mut().unwrap().start.wall = u64::MAX;
+        let (receipt, _) = self.granted_receipt(&endpoint, grant).await?;
+        assert_eq!(receipt.unwrap().modified, first.modified);
+        let refreshed = self.object_traffic().batches;
+        assert_eq!(refreshed.heads - warm.heads, 2);
+        assert_eq!(refreshed.historical_heads - warm.historical_heads, 1);
         // A direct check cannot substitute that HEAD for a full proof GET.
         self.batch_receipt(&endpoint, grant, service_availability::ReadPurpose::Observe)
             .await?
@@ -806,7 +905,7 @@ impl FleetCatalog {
         assert_eq!(after.gets - before.gets, 4);
         assert_eq!(after.historical_gets - before.historical_gets, 2);
         assert_eq!(after.heads, before.heads);
-        // A writer must also perform its own full GET for each turn.
+        // Duplicate submissions always require a full GET on each turn.
         // Duplicate operations still verify their own signature and token.
         let (reply, _receiver) = oneshot::channel();
         let retry = Pending {
@@ -840,6 +939,13 @@ impl FleetCatalog {
         put(&current).await?;
         assert!(matches!(
             read().await,
+            Err(FleetCatalogError::Corrupt("original heartbeat receipt"))
+        ));
+        // Even with both slots warm a carried version cannot act as
+        // another carried row's original proof.
+        assert!(self.granted_original(&endpoint, grant).is_none());
+        assert!(matches!(
+            self.granted_receipt(&endpoint, grant).await,
             Err(FleetCatalogError::Corrupt("original heartbeat receipt"))
         ));
         Ok(())

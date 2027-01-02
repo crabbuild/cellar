@@ -26,6 +26,12 @@ use std::{
 use tokio::sync::oneshot;
 
 const SHARDS: usize = 32;
+const SHARD_COLLECT_MS: u64 = 100;
+
+// Leave the primary 150 ms for transport and storage after both cuts.
+// Even a subsequent 1,100 ms standby attempt and two confirmation cuts
+// fit inside the publisher's original three-second turn.
+const PRIMARY_RETRY_MS: u64 = SHARD_COLLECT_MS + 2 * SERVICE_COLLECT_MS + 150;
 const ROWS: usize = 64;
 const BYTES: usize = 64 * 1024;
 const SHARD: u8 = 197;
@@ -418,6 +424,7 @@ impl ShardRead {
     }
 }
 
+#[derive(Clone)]
 struct Observation {
     owner: DomainToken,
     start: cellule_logic::service_availability::Sample,
@@ -466,6 +473,65 @@ struct Committed {
     modified: u64,
 }
 
+impl Committed {
+    // A carried row cannot introduce another link, change the signed
+    // operation, or take its timestamp from the carrying revision.
+    fn proves_origin(&self, current: &Self, row: &Row, node: NodeId, grant: Grant) -> bool {
+        row.origin.as_ref() == Some(&self.version)
+            && self.batch.catalog == current.batch.catalog
+            && self.batch.shard == grant.shard
+            && self.batch.policy == grant.policy
+            && self.batch.revision < current.batch.revision
+            && self
+                .batch
+                .row(node)
+                .is_some_and(|proof| proof.origin.is_none() && proof.pulse == row.pulse)
+    }
+}
+
+// Only the writer's own exact post-CAS GET may seed the next If-Match.
+// This is never a receipt for a retry. The CAS tests currency, including
+// takeover, and each revision changes the body even when carrying rows.
+struct RenewalBase {
+    committed: Committed,
+    start: cellule_logic::service_availability::Sample,
+}
+
+impl RenewalBase {
+    fn covers(
+        &self,
+        pending: &[Pending],
+        now: cellule_logic::service_availability::Sample,
+    ) -> bool {
+        let batch = &self.committed.batch;
+        pending.iter().all(|p| {
+            let next = &p.pulse.op;
+            let Some(row) = NodeId::new(next.body.node)
+                .ok()
+                .and_then(|node| batch.row(node))
+            else {
+                return false;
+            };
+            let prior = &row.pulse.op;
+            row.origin.is_none()
+                && batch.catalog == next.body.catalog
+                && batch.shard == p.grant.shard
+                && batch.policy == p.grant.policy
+                && prior.body.boot == next.body.boot
+                && prior.body.process == next.body.process
+                && prior.body.window().successor(next.body.issued) == Some(next.body.window())
+                && prior
+                    .body
+                    .window()
+                    .deadline(self.committed.modified, self.start, now)
+                    .is_some()
+                && prior
+                    .id()
+                    .is_ok_and(|id| next.predecessor.as_ref() == Some(&hex::encode(id)))
+        })
+    }
+}
+
 struct Pending {
     pulse: Pulse,
     grant: Grant,
@@ -509,7 +575,9 @@ struct Lane {
     active: AtomicUsize,
     held: AtomicBool,
     pending: parking_lot::Mutex<Vec<Pending>>,
-    flush: Mutex<()>,
+    // One use, under the shard's existing dispatch lock. No reader,
+    // publisher, standby or other writer can supply a base.
+    flush: Mutex<Option<RenewalBase>>,
 }
 
 // Private to one signed publication. An attempted route is never evidence
@@ -1001,15 +1069,7 @@ impl FleetCatalog {
                 }
             }
             .ok_or_else(missing)?;
-            let proof = original.batch.row(endpoint.node).ok_or_else(missing)?;
-            if original.version != version
-                || original.batch.catalog != current.batch.catalog
-                || original.batch.shard != grant.shard
-                || original.batch.policy != grant.policy
-                || proof.origin.is_some()
-                || proof.pulse != row.pulse
-                || original.batch.revision >= current.batch.revision
-            {
+            if !original.proves_origin(current, row, endpoint.node, grant) {
                 return Err(missing());
             }
             original.modified
@@ -1050,6 +1110,39 @@ impl FleetCatalog {
         }
     }
 
+    // Only a protected grant may use this candidate. The historical
+    // slot is populated by a versioned GET. Require the same proof as a
+    // fresh origin read and retain its own clock samples on every hit.
+    fn granted_original(
+        &self,
+        endpoint: &FleetServiceEndpoint,
+        grant: Grant,
+    ) -> Option<Observation> {
+        let io = &self.inner.heartbeat_io;
+        let index = usize::from(grant.shard);
+        let cached = |slot: &parking_lot::Mutex<Option<Observation>>| {
+            slot.lock()
+                .as_ref()
+                .filter(|entry| {
+                    entry.owner.same_owner(&self.inner.domain)
+                        && entry.body.matches_key(endpoint.catalog, grant)
+                })
+                .cloned()
+        };
+        let observed = cached(io.observations.get(index)?)?;
+        let current = &observed.body.value;
+        let row = current.batch.row(endpoint.node)?;
+        if row.origin.is_none() {
+            return Some(observed);
+        }
+        let original = cached(io.originals.get(index)?)?;
+        original
+            .body
+            .value
+            .proves_origin(current, row, endpoint.node, grant)
+            .then_some(original)
+    }
+
     // A signed, versioned pulse is positive proof for its original
     // interval. Carry-forward and renewals cannot shorten it. Only the
     // protected publication can invalidate the boot, key or grant.
@@ -1058,41 +1151,25 @@ impl FleetCatalog {
         endpoint: &FleetServiceEndpoint,
         grant: Grant,
     ) -> Result<(Option<Receipt>, cellule_logic::service_availability::Sample)> {
-        let index = usize::from(grant.shard);
-        let io = &self.inner.heartbeat_io;
-        let slot = io
-            .observations
-            .get(index)
-            .ok_or(FleetCatalogError::Conflict)?;
-        let cached = slot
-            .lock()
-            .as_ref()
-            .filter(|entry| {
-                entry.owner.same_owner(&self.inner.domain)
-                    && entry.body.matches_key(endpoint.catalog, grant)
-            })
-            .map(|v| (v.body.value.clone(), v.start, v.received));
-        if let Some((current, start, received)) = cached {
-            // Only an original commit proves its own timestamp. A carried
-            // pulse takes the ordinary fresh current and origin checks.
-            if current
-                .batch
-                .row(endpoint.node)
-                .is_some_and(|row| row.origin.is_none())
-            {
-                let receipt = self
-                    .receipt(&current, OriginRead::Direct, endpoint, grant)
-                    .await?;
-                if receipt.as_ref().is_some_and(|r| {
-                    let now = sample();
-                    let window = r.body.window();
-                    window.deadline(r.modified, start, received).is_some()
-                        && window
-                            .deadline(r.modified, start, now)
-                            .is_some_and(|end| end > now.mono.saturating_add(500))
-                }) {
-                    return Ok((receipt, start));
-                }
+        if usize::from(grant.shard) >= SHARDS {
+            return Err(FleetCatalogError::Conflict);
+        }
+        if let Some(original) = self.granted_original(endpoint, grant) {
+            let start = original.start;
+            let receipt = self
+                .receipt(&original.body.value, OriginRead::Direct, endpoint, grant)
+                .await?;
+            if receipt.as_ref().is_some_and(|r| {
+                let now = sample();
+                let window = r.body.window();
+                window
+                    .deadline(r.modified, start, original.received)
+                    .is_some()
+                    && window
+                        .deadline(r.modified, start, now)
+                        .is_some_and(|end| end > now.mono.saturating_add(500))
+            }) {
+                return Ok((receipt, start));
             }
         }
         let start = sample();
@@ -1232,7 +1309,7 @@ impl FleetCatalog {
             // later pins, one at a time, within the same absolute deadline.
             let (mut attempted, budget) = match standby {
                 Some(i) if i > active_index + 1 => (i, 1100),
-                Some(_) => (active_index, 650),
+                Some(_) => (active_index, PRIMARY_RETRY_MS),
                 None => (active_index, 2100),
             };
             let first = candidate(attempted)?;
@@ -1381,11 +1458,11 @@ impl FleetCatalog {
         // per shard. No worker outlives the callers or holds a sync guard.
         let turn = async {
             if renewal {
-                asyncrt::sleep(Duration::from_millis(100)).await;
+                asyncrt::sleep(Duration::from_millis(SHARD_COLLECT_MS)).await;
             }
             lane.flush.lock().await
         };
-        let guard = asyncrt::select! {
+        let mut guard = asyncrt::select! {
             result = &mut receive => return result.map_err(|_| FleetCatalogError::Unconfirmed)?,
             guard = turn => guard,
         };
@@ -1397,7 +1474,7 @@ impl FleetCatalog {
             // Do not select on our own receipt during dispatch. It may be
             // ready while the remaining publishers still need their proofs.
             crate::bucket::CatalogPurpose::Heartbeat
-                .during(self.flush_batch(writer, grant, pending))
+                .during(self.flush_batch(writer, grant, pending, &mut guard))
                 .await?;
         }
         drop(guard);
@@ -1530,10 +1607,15 @@ impl FleetCatalog {
         writer: &Writer,
         grant: Grant,
         pending: Vec<Pending>,
+        base: &mut Option<RenewalBase>,
     ) -> Result<()> {
-        // Acquire the shard ETag before checking publication. A writer which
-        // lost its slot cannot replace a subsequently confirmed boot.
-        let current = self.read_batch(grant, None).await?;
+        // Acquire the shard ETag before checking publication. Consume the
+        // base even on cancellation or an ambiguous outcome. Startup,
+        // retries, carried rows and changed boots need a fresh GET.
+        let current = match base.take().filter(|b| b.covers(&pending, sample())) {
+            Some(b) => Some(b.committed),
+            None => self.read_batch(grant, None).await?,
+        };
         let mut batch = match self.next_batch(writer, grant, current.as_ref()) {
             Ok(batch) => batch,
             Err(FleetCatalogError::Conflict) => {
@@ -1547,8 +1629,8 @@ impl FleetCatalog {
         let renewal = pending.iter().all(|p| p.pulse.op.body.sequence > 1);
         let cut = self.writer_cut(renewal).await?;
         let mut checked = Vec::new();
-        // The pending set closed before the current GET. Share historical
-        // GETs only within this pre-CAS check of one shard and policy.
+        // Only a fresh GET can match a duplicate or require history.
+        // Share historical GETs only within this check of one shard and policy.
         let origins = Origins::default();
         for (p, endpoint) in self.pulse_endpoints(&cut, pending).await {
             match self
@@ -1590,6 +1672,7 @@ impl FleetCatalog {
             .await;
         // A transport error may have followed a successful commit. Prove
         // the exact revision; subsequent retries find the operation by id.
+        let start = sample();
         let committed = self.read_batch(grant, None).await?;
         let Some(committed) = committed.filter(|r| *r.batch == batch) else {
             return match put {
@@ -1607,6 +1690,10 @@ impl FleetCatalog {
             }
             .await;
             let _ = p.reply.send(result);
+        }
+        let token = &committed.token;
+        if !token.is_empty() && token.len() <= 1024 && matches!(put, Ok(Some(t)) if t == *token) {
+            *base = Some(RenewalBase { committed, start });
         }
         Ok(())
     }

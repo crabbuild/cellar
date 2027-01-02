@@ -98,7 +98,7 @@ and storage safety readers independent of application traffic.
 
 - Verify before dialing, after the challenge and on the server. Keep the earliest expiry.
 - For stable signed batches, upgrade all writers, then call [open_service_read_grants](../../crates/cellule/durability/raft/fleet_catalog/service_grants.rs) with a fresh request. Set shared readers to `Granted`.
-- An open gate protects authority for two seconds from read start. Verify the signed heartbeat against its original version and deadline. Failed refreshes refuse admission.
+- An open gate protects authority for two seconds from read start. A carried pulse needs the identical signed original, version and clock samples. Failed refreshes refuse admission.
 - Before changing a binding, denial, issuer policy or grant, close the gate by CAS and drain for 3,001 ms including clock uncertainty. Budget for this delay on every retry. Keep gate objects with the catalog.
 - A closed gate restores fresh reads after outstanding grants expire. Reconcile uncertain writes before rearming. Use `Direct` to bypass grants immediately on a reader.
 
@@ -117,9 +117,10 @@ and rollback require a fresh boot. Never accept two availability sources.
    operation ID, node, boot, process, sequence, issue time, predecessor digest and expiry.
    Reject stale grants, gaps and duplicate sequences with different bodies.
 3. Use [conditional writes](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html)
-   on one object per shard. Fence authorized takeover with a higher writer
-   epoch in that object. Compare its ETag and advance a unique revision on
-   every change. A losing writer stops. Never assume cross-key atomicity.
+   per shard. Fence takeover with a higher writer epoch. Compare ETags
+   and increment revisions. Only exact, live successors may reuse the
+   writer’s last readback once for If-Match. A losing writer stops.
+   Never assume cross-key atomicity.
 4. Read back each operation, digest and committed version before confirming
    renewal. Resolve lost replies by receipt. For unchanged rows verify the
    original version, timestamp and expiry. Never refresh a row from a later
