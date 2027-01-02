@@ -99,7 +99,7 @@ python3 tools/multi-raft/cell_groups.py --suite archive \
 | `javascript-*`, `python-*` | The same through the language adapters |
 | `native-docker*`, `controller-provider`, `provider-journals` | Containers that belong to cells in a group |
 | `managed-foca-recovery` | Rotate a live voter certificate, inspect peers, resume two original voters under a hold and verify repair against RustFS |
-| `foca-availability` | Reconcile lost heartbeats and deliver delayed writes after expiry, cutover and rollback on versioned RustFS |
+| `foca-availability` | Verify named RPC, heartbeat expiry, lost replies and delayed writes after cutover and rollback on versioned RustFS |
 | `foca-fleet` | Rotate ordinary Fleet listeners, fall back to targeted reads and replace a crashed writer at the same address on versioned RustFS |
 | `managed-foca-disaster` | Restore stable histories under an existing evacuation and verify fence receipts from a cold process against RustFS |
 | `managed-*` | Placement, split, merge, repair and retirement in a managed fleet |
@@ -109,7 +109,7 @@ python3 tools/multi-raft/cell_groups.py --suite archive \
 source changed meanwhile. Its `limitations` field says what the set does not prove.
 
 Run the [discovery checks](discovery_scale.py) from the repository root.
-The runner checks the exact test names and stops on missing or failed cases.
+Both discovery runners [check 36 service windows](named_service_evidence.py) across two callers, active and targeted modes, and one, four then three providers. Counts cover foreground client reads only.
 
 ```sh
 python3 tools/multi-raft/discovery_scale.py

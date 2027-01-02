@@ -33,6 +33,7 @@ import subprocess
 import sys
 import time
 
+import named_service_evidence
 import trial_clock
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -283,6 +284,9 @@ def run(target, cases, *, ignored=False):
     print(result.stdout, flush=True)
     result.check_returncode()
     verify(result.stdout, cases)
+    if cases == PARTITION_POLICY:
+        report = named_service_evidence.observations(result.stdout)
+        print("Verified service windows", json.dumps(report["summary"]), flush=True)
 
 
 HYBRID = (

@@ -12,14 +12,22 @@ from unittest.mock import MagicMock, patch
 import discovery_scale as scale
 import store_probe
 import trial_clock
+from test_named_service_evidence import service_windows
 
 
-def results(names):
-    return ("".join(f"test {name} ... ok\n" for name in names)
+def results(names, *, include_windows=True):
+    windows = service_windows() if include_windows and tuple(names) == scale.PARTITION_POLICY else ""
+    return (windows + "".join(f"test {name} ... ok\n" for name in names)
             + f"test result: ok. {len(names)} passed; 0 failed; 0 ignored; 1 filtered out\n")
 
 
 class DiscoveryScaleTests(unittest.TestCase):
+    def test_catalog_checks_require_service_windows_even_after_libtest_success(self):
+        success = subprocess.CompletedProcess([], 0, results(scale.PARTITION_POLICY, include_windows=False))
+        with patch("subprocess.run", return_value=success), contextlib.redirect_stdout(io.StringIO()), \
+                self.assertRaisesRegex(ValueError, "service windows"):
+            scale.run(("cellule", "--test", "native_raft_fleet_catalog"), scale.PARTITION_POLICY)
+
     def test_store_clock_requires_the_whole_offset_interval_inside_the_budget(self):
         context = "colima-cellule-multi-raft-test"
         with patch("time.time_ns", side_effect=[10**9, 1_200_000_000] * 3), \
