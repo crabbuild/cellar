@@ -163,8 +163,8 @@ Live trials run last to avoid exhausting ports.
 
 ### Mixed fleets on loopback
 
-Compare 1,024 services and 16 managed owners with one or all services registering serially with local journals. Verify calls across same-address restart and two RF3
-repairs, renewed heartbeats for every listener-owned boot and retained reservations.
+Run 1,024 services alongside 16 managed owners. Journal one or all registrations. Verify exact-ID calls through same-address restart and RF3 repair.
+With all registered, [test named calls](../../crates/cellule/tests/support/cell_group_discovery_named.rs) to every boot. Check process echoes, heartbeat renewal, retained reservations and an empty watch after withdrawal.
 Time launch, convergence and withdrawals. Use `--loopback` for catalog stress and 2,049 listeners.
 
 Use `--extended-loopback` on a dedicated host for 10,000 service listeners

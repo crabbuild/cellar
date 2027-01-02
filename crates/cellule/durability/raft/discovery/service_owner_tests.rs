@@ -98,15 +98,19 @@ pub(super) async fn reserve(
     cut: &mut FleetSnapshot,
     n: u128,
 ) -> Result<FleetServiceRegistration> {
-    reserve_spec(catalog, cut, n, spec(n)).await
+    reserve_capability(catalog, cut, n, [3; 32]).await
 }
 
-async fn reserve_spec(
+pub(super) async fn reserve_capability(
     catalog: &FleetCatalog,
     cut: &mut FleetSnapshot,
     n: u128,
-    spec: FleetNodeSpec,
+    capability_digest: [u8; 32],
 ) -> Result<FleetServiceRegistration> {
+    let spec = FleetNodeSpec {
+        capability_digest,
+        ..spec(n)
+    };
     let reserve = request(cut, n);
     *cut = catalog
         .reserve_node(cut, &reserve, &spec, TIMEOUT)

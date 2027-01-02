@@ -214,6 +214,19 @@ fn service_only_fleet_repairs_across_seven_partitions() -> Result<()> {
     pooled_trial(12, Services::Mixed(1024), false, 7)
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore = "live named application calls during repair of two RF3 groups"]
+async fn named_service_calls_rotate_through_repair_and_withdrawal() -> Result<()> {
+    run(
+        12,
+        Services::Registered(24),
+        false,
+        3,
+        tokio::runtime::Handle::current(),
+    )
+    .await
+}
+
 #[test]
 #[ignore = "register and withdraw 1,024 live services around a two-group repair"]
 fn listener_registered_services_repair_across_seven_partitions() -> Result<()> {

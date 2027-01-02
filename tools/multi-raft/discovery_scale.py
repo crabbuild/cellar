@@ -187,6 +187,7 @@ SCALE = (
     "raft::discovery::tests::thousand_instances_converge_from_sparse_seeds_after_partition",
     "raft::discovery::tests::thousand_boot_catalog_rollout_verifies_all_generations",
     "raft::discovery::quorum_tests::service_only_owners_stay_out_of_repair_and_voting",
+    "raft::discovery::quorum_tests::named_service_calls_rotate_through_repair_and_withdrawal",
 )
 TRANSITIONS = ("retirement_keeps_required_archive_pins",)
 FLEET = (

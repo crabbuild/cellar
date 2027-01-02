@@ -5,7 +5,8 @@
 use super::{
     super::{
         service_owner_tests, FleetDiscoveryListener, FleetServiceApplication,
-        FleetServiceCredentials, FleetServiceResolver, Monitor, Peer, RaftFocaOptions,
+        FleetServiceCredentials, FleetServiceName, FleetServiceResolver, Monitor, Peer,
+        RaftFocaOptions,
     },
     Fixture, Issuer, TIMEOUT,
 };
@@ -41,6 +42,9 @@ pub(super) mod benchmark;
 #[path = "cell_group_discovery_overload.rs"]
 mod overload;
 
+#[path = "cell_group_discovery_named.rs"]
+mod named;
+
 pub(super) enum Workload {
     Full(AssignmentLoad, benchmark::Meter),
     Load(AssignmentLoad),
@@ -61,6 +65,7 @@ pub(super) enum Services {
 
 pub(super) struct Prepared {
     catalog: FleetCatalog,
+    name: Option<FleetServiceName>,
     metered: Option<Arc<super::fixture::fault::Store>>,
     batch: bool,
     load: Option<bool>,
@@ -116,6 +121,9 @@ impl Services {
             Self::Hybrid(_) | Self::Churn | Self::Full(_) | Self::Load { batch: true, .. }
         );
         let mut cohort = Prepared {
+            name: matches!(self, Self::Registered(_))
+                .then(|| FleetServiceName::new("commerce", "inventory", NonZeroU16::MIN, [3; 32]))
+                .transpose()?,
             catalog: if batch {
                 first
                     .catalog
@@ -168,7 +176,17 @@ impl Services {
                 target = Some(cohort.pending.len());
             }
             if challenge || !matches!(self, Self::Mixed(_)) {
-                let reg = service_owner_tests::reserve(catalog, &mut cut, n).await?;
+                let reg = if let Some(name) = cohort.name {
+                    service_owner_tests::reserve_capability(
+                        catalog,
+                        &mut cut,
+                        n,
+                        name.capability_digest(),
+                    )
+                    .await?
+                } else {
+                    service_owner_tests::reserve(catalog, &mut cut, n).await?
+                };
                 // Issue one request before managed startup advances the head.
                 // The challenged owner must reconcile this real stale request.
                 let staged = challenge.then(|| service_owner_tests::request(&cut, (1 << 64) + n));
@@ -521,6 +539,7 @@ impl Prepared {
     {
         let Self {
             catalog,
+            name,
             metered,
             batch,
             load,
@@ -544,9 +563,19 @@ impl Prepared {
         let manual = published.len();
         let total = manual + reservations.len();
         let mut applications = Vec::new();
-        let targets = if load.is_some() { pending.len() } else { 1 };
+        let mut named = name
+            .map(|name| named::Probe::new(&catalog, name))
+            .transpose()?;
+        let targets = if load.is_some() || named.is_some() {
+            pending.len()
+        } else {
+            1
+        };
         for registration in pending.iter().take(targets) {
-            applications.push(ApplicationProbe::new(&catalog, &registration.reg, load)?);
+            applications.push(match &named {
+                Some(probe) => probe.provider(&catalog, &registration.reg)?,
+                None => ApplicationProbe::new(&catalog, &registration.reg, load)?,
+            });
         }
         let journals = tempfile::tempdir()?;
         let mut tasks = Vec::with_capacity(total);
@@ -574,7 +603,7 @@ impl Prepared {
                             &domain,
                             &remote,
                             journals.path(),
-                            &mut applications[if load.is_some() { index } else { 0 }],
+                            &mut applications[if targets == 1 { 0 } else { index }],
                         )
                         .await
                         .with_context(|| format!("service registration {index}"))?
@@ -796,10 +825,15 @@ impl Prepared {
             let after = if full.is_some() {
                 exercise(monitors, expected, workload).await?
             } else {
-                Box::pin(
+                let repair = Box::pin(
                     applications[0].during(expected[0], exercise(monitors, expected, workload)),
-                )
-                .await?
+                );
+                match &mut named {
+                    Some(probe) => {
+                        Box::pin(probe.during(&registered, &applications, repair)).await?
+                    }
+                    None => repair.await?,
+                }
             };
             ensure!(after.len() == total);
             let current = &after[..registered.len()];
@@ -869,6 +903,9 @@ impl Prepared {
         let elapsed = mono_ms() - drain;
         let cut = catalog.read(TIMEOUT).await?;
         ensure!(cut.discovery_service_count() as usize == manual);
+        if let Some(probe) = &mut named {
+            Box::pin(probe.withdrawn()).await?;
+        }
         for &(node, id) in &reservations {
             ensure!(catalog.resolve_service(node, TIMEOUT).await?.is_none());
             ensure!(catalog
@@ -1008,10 +1045,10 @@ fn heartbeat_window_counts_crossing_receipts_once() {
     assert_eq!(traffic.cut.paired_reads_since(after), 0);
 }
 
-// Exercise exactly one application in both profiles. The lookup has no
-// gossip dependency and keeps the same client and address across restart.
+// The exact probe keeps the same client and address across restart. Named
+// listeners have distinct leaves under their own shared application issuer.
 struct ApplicationProbe {
-    ca: Issuer,
+    ca: Arc<Issuer>,
     load: Option<bool>,
     ready: watch::Sender<bool>,
     resolver: FleetServiceResolver,
@@ -1034,9 +1071,20 @@ impl ApplicationProbe {
         service: &FleetServiceRegistration,
         load: Option<bool>,
     ) -> Result<Self> {
-        let mut params = rcgen::CertificateParams::new(Vec::<String>::new())?;
-        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
-        let ca = Issuer::self_signed(params, rcgen::KeyPair::generate()?)?;
+        Self::with_issuer(
+            catalog,
+            service,
+            load,
+            Arc::new(service_owner_tests::issuer()?),
+        )
+    }
+
+    fn with_issuer(
+        catalog: &FleetCatalog,
+        service: &FleetServiceRegistration,
+        load: Option<bool>,
+        ca: Arc<Issuer>,
+    ) -> Result<Self> {
         let spec = &service.reservation.spec;
         let resolver = FleetServiceResolver::new(
             catalog,
@@ -1153,17 +1201,26 @@ impl ApplicationProbe {
     ) -> Result<u64> {
         asyncrt::timeout(Duration::from_secs(6), async {
             let mut session = resolver.connect(Duration::from_secs(5)).await?;
-            ensure!(session.endpoint.boot == peer.boot && session.endpoint.process == peer.process);
-            ensure!(Some(session.endpoint.address) == address);
-            let connected = mono_ms();
-            session.stream.write_u8(9).await?;
-            session.stream.flush().await?;
-            let mut process = [0; 16];
-            session.stream.read_exact(&mut process).await?;
-            ensure!(process == peer.process.bytes());
-            Ok(connected)
+            Self::echo(&mut session, address, peer).await
         })
         .await?
+    }
+
+    async fn echo(
+        session: &mut crate::raft::discovery::FleetServiceConnection,
+        address: Option<SocketAddr>,
+        peer: Peer,
+    ) -> Result<u64> {
+        ensure!(session.endpoint.node == peer.node);
+        ensure!(session.endpoint.boot == peer.boot && session.endpoint.process == peer.process);
+        ensure!(Some(session.endpoint.address) == address);
+        let connected = mono_ms();
+        session.stream.write_u8(9).await?;
+        session.stream.flush().await?;
+        let mut process = [0; 16];
+        session.stream.read_exact(&mut process).await?;
+        ensure!(process == peer.process.bytes());
+        Ok(connected)
     }
 
     async fn during<T>(&self, peer: Peer, exercise: impl Future<Output = Result<T>>) -> Result<T> {

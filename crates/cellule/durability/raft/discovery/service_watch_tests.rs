@@ -28,10 +28,8 @@ async fn watch_resynchronizes_after_overflow_while_selection_continues() -> Resu
     let mut expected = BTreeMap::new();
     let cursor = tokio::sync::Mutex::new(ServiceSelection::default());
     for n in 1..=1025u128 {
-        let mut member = spec(n);
-        member.capability_digest = name.capability_digest();
-        let node = member.node;
-        let reg = reserve_spec(&catalog, &mut cut, n, member).await?;
+        let reg = reserve_capability(&catalog, &mut cut, n, name.capability_digest()).await?;
+        let node = reg.reservation.spec.node;
         let req = request(&cut, (1 << 64) + n);
         let tls = options(&ca, ([127, 0, 0, 1], (n + 20_000) as u16).into())?;
         let leaf = CertificateParams::new(vec!["localhost".into()])?
