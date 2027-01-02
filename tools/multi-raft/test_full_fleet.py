@@ -127,6 +127,77 @@ class FleetTraffic(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "suspension point"):
             full_fleet.verify("", 100, interrupted=True, rejoin=True)
 
+    def test_reader_domains_reconcile_all_calls_and_charge_both_sides(self):
+        idle = self.sample("idle")
+        idle["workload"]["reader_phase_reads"] = [[0, 0], [0, 0]]
+        full_fleet.rates(idle, 100, reader_domains=2)
+        idle["workload"]["reader_phase_reads"][1] = [1, 0]
+        with self.assertRaises(ValueError):
+            full_fleet.rates(idle, 100, reader_domains=2)
+        for label in ("hot", "uniform"):
+            row = self.sample(label)
+            work = row["workload"]
+            hot = label == "hot"
+            hits = [1500] + [0] * 995 if hot else [2] * 504 + [1] * 492
+            work.update(reader_hits=[hits, hits], resolution="exact" if hot else "named",
+                        reader_queued_dials=[0, 0] if hot else [3, 5],
+                        reader_phase_reads=[[7, 3], [11, 15]])
+            result = full_fleet.rates(row, 100, reader_domains=2)
+            self.assertEqual(result["reader_summary"], dict(domains=2, providers=1 if hot else 996,
+                             queued=0 if hot else 8,
+                             minimum=0 if hot else 2, peak=3000 if hot else 4, client_reads=36, server_reads=24))
+            for domains in (0, 1, 3, 101):
+                with self.assertRaises(ValueError):
+                    full_fleet.rates(row, 100, reader_domains=domains)
+            wrong = hits.copy()
+            wrong[0] -= 1
+            wrong[1] += 1
+            for key, value in (("reader_hits", [wrong, hits]), ("reader_hits", [hits[:-1], hits]),
+                               ("reader_hits", [hits]), ("reader_hits", [[True] + hits[1:], hits]),
+                               ("reader_phase_reads", [[8, 3], [11, 15]]),
+                               ("reader_phase_reads", [[0, 0], [18, 18]]),
+                               ("reader_phase_reads", [[7, 4], [10, 15]]),
+                               ("reader_queued_dials", [1 if hot else 1501, 0]),
+                               ("reader_queued_dials", [False, 0]),
+                               ("reader_queued_dials", [0, -1]),
+                               ("reader_queued_dials", [0]),
+                               ("reader_queued_dials", None),
+                               ("resolution", "named" if hot else "exact")):
+                bad = row | {"workload": work | {key: value}}
+                with self.subTest(label=label, key=key), self.assertRaises(ValueError):
+                    full_fleet.rates(bad, 100, reader_domains=2)
+
+    def test_full_load_rejects_identical_cold_cursors_and_missing_providers(self):
+        work = dict(resolution="named", reader_phase_reads=[[1, 0]] * 100,
+                    reader_queued_dials=[0] * 100,
+                    assignment_phase_reads=dict(resolve=100, confirm=0, admit=20),
+                    reader_hits=[[1] * 300 + [0] * 696] * 100)
+        with self.assertRaisesRegex(ValueError, "missed providers"):
+            full_fleet.reader_window("uniform", work, 1000, 100)
+        work["reader_hits"] = [[int((n - i * 10) % 996 < 300) for n in range(996)] for i in range(100)]
+        report = full_fleet.reader_window("uniform", work, 1000, 100)
+        self.assertEqual(report["providers"], 996)
+        work["reader_queued_dials"][0] = 1
+        with self.assertRaisesRegex(ValueError, "queued dial"):
+            full_fleet.reader_window("uniform", work, 1000, 100)
+
+    def test_named_recovery_requires_ordered_complete_rotations(self):
+        lines = []
+        for i, (begin, end) in enumerate([
+                ("repair interrupted: 999 listeners", "repair interrupted: verified 996"),
+                ("repair second loss: reconciled original", "repair SlowDown:"),
+                ("all-paths start rejoin", "rejoin Suspended: verified 996"),
+                ("resumed 401 of 999 owners", "rejoin Rejoining: verified 996"),
+                ("verified rejoin convergence {}", "rejoin Converged: verified 996")]):
+            lines.extend([begin, f"verified named round {i} reader {i % 3} unique original processes 996", end])
+        trace = "\n".join(lines)
+        full_fleet.reader_rounds(trace, 3, False, True)
+        for old, new in ((lines[1], ""), (lines[1], lines[1] + "\n" + lines[1]),
+                         ("reader 1", "reader 0"), ("processes 996", "processes 995"),
+                         (lines[3] + "\n" + lines[4], lines[4] + "\n" + lines[3])):
+            with self.assertRaises(ValueError):
+                full_fleet.reader_rounds(trace.replace(old, new, 1), 3, False, True)
+
     def test_serial_admissions_use_nearest_rank_and_count_slow_joins(self):
         launch = "registered 996 live services, 0 prepublished, launch 250000 ms"
         samples = [5100] * 9 + [150] * 987
@@ -166,7 +237,7 @@ class FleetTraffic(unittest.TestCase):
         rows = [full_fleet.rates(self.sample(label), 100) for label in ("idle", "hot", "uniform", "repair")]
         self.assertEqual(rows[1]["reads_per_assignment"], 0.02)
         full_fleet.check_assignment_budget(rows, 21)
-        with self.assertRaisesRegex(ValueError, "hot"):
+        with self.assertRaisesRegex(ValueError, "hot .*60 reads for 3000 assignments.*uniform .*60 reads"):
             full_fleet.check_assignment_budget(rows, 20)
         rows[1]["workload"]["assignment_reads"] = 59
         with self.assertRaisesRegex(ValueError, "uniform"):

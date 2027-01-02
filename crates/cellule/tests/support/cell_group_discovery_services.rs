@@ -45,6 +45,9 @@ mod overload;
 #[path = "cell_group_discovery_named.rs"]
 mod named;
 
+#[path = "cell_group_discovery_readers.rs"]
+mod readers;
+
 pub(super) enum Workload {
     Named(Arc<std::sync::atomic::AtomicUsize>),
     Full(AssignmentLoad, benchmark::Meter),
@@ -72,6 +75,7 @@ pub(super) struct Prepared {
     load: Option<bool>,
     churn: Option<churn::Churn>,
     full: Option<benchmark::Meter>,
+    reader_count: usize,
     load_hosts: Vec<Monitor>,
     domain: Arc<ExecutionDomain>,
     remote: Handle,
@@ -121,8 +125,14 @@ impl Services {
             self,
             Self::Hybrid(_) | Self::Churn | Self::Full(_) | Self::Load { batch: true, .. }
         );
+        let reader_count = if matches!(self, Self::Full(_)) {
+            readers::configured_count()?
+        } else {
+            0
+        };
         let mut cohort = Prepared {
-            name: matches!(self, Self::Registered(_))
+            reader_count,
+            name: (matches!(self, Self::Registered(_)) || reader_count > 0)
                 .then(|| FleetServiceName::new("commerce", "inventory", NonZeroU16::MIN, [3; 32]))
                 .transpose()?,
             catalog: if batch {
@@ -547,6 +557,7 @@ impl Prepared {
             mut churn,
             mut load_hosts,
             full,
+            reader_count,
             domain,
             remote,
             pending,
@@ -579,6 +590,9 @@ impl Prepared {
             });
         }
         let journals = tempfile::tempdir()?;
+        let reader_domains: Vec<_> = (0..reader_count)
+            .map(|_| ExecutionDomain::new(remote.clone()))
+            .collect();
         let mut tasks = Vec::with_capacity(total);
         let start = mono_ms();
         let outcome = Box::pin(async {
@@ -719,7 +733,8 @@ impl Prepared {
                 ))
                 .await
                 .context("pre-load fleet convergence")?;
-                let load = AssignmentLoad {
+                let mut load = AssignmentLoad {
+                    readers: None,
                     domain: domain.clone(),
                     remote: remote.clone(),
                     catalog: catalog.clone(),
@@ -733,6 +748,15 @@ impl Prepared {
                             .collect(),
                     ),
                 };
+                if !reader_domains.is_empty() {
+                    load.readers = Some(Arc::new(readers::Readers::open(
+                        &reader_domains,
+                        metered.as_ref().context("independent reader store")?,
+                        &applications[0].ca,
+                        name.context("independent reader service name")?,
+                        &load,
+                    )?));
+                }
                 Some(match full.as_ref() {
                     Some(meter) => Workload::Full(load, meter.clone()),
                     None => Workload::Load(load),
@@ -870,6 +894,9 @@ impl Prepared {
         .await;
         // Shut down externally managed listeners together. Serialize actual
         // withdrawals on the shared head and join every task even on error.
+        for reader in reader_domains {
+            reader.shutdown().await;
+        }
         let drain = mono_ms();
         for (shutdown, _) in tasks.iter().skip(reservations.len()) {
             shutdown.send_replace(true);
@@ -1263,6 +1290,7 @@ struct AssignmentLatency {
 }
 
 pub(super) struct AssignmentLoad {
+    readers: Option<Arc<readers::Readers>>,
     domain: Arc<ExecutionDomain>,
     remote: Handle,
     catalog: FleetCatalog,
@@ -1365,7 +1393,12 @@ impl AssignmentLoad {
             targets,
             batch,
             shared,
+            readers,
         } = self;
+        ensure!(
+            readers.is_none(),
+            "independent readers require all-path accounting"
+        );
         let batch = *batch;
         // Bound in-flight work below the 32-dial limit per endpoint. Queueing
         // counts against the scheduled request's latency and the overall rate.

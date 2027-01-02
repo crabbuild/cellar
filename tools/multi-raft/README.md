@@ -2,7 +2,7 @@
 
 # Raft campaign tools
 
-Check that cells in shared Raft groups keep their promises when processes, disks, leaders and the object store fail.
+Check shared Raft groups under process, disk, leader and storage failures. Local checks cannot establish performance across independent hosts, zones or cloud S3.
 
 [Multi-Raft design](../../docs/design/multi-raft/README.md) · [Performance tools](../perf/README.md) · [Recovery tests](../cellule-recovery-tests/README.md) · [Release gates](release/README.md)
 
@@ -17,14 +17,13 @@ Check that cells in shared Raft groups keep their promises when processes, disks
    new output directory: result, journal, logs
 ```
 
-These local checks cannot establish performance across independent hosts, zones or cloud S3.
-
 ## Pick a tool
 
 | Question | Tool | Runs as |
 | --- | --- | --- |
 | Can batching cut heartbeat PUTs by at least 90% over 996 services and four managed hosts? | [`discovery_scale.py --hybrid-rustfs --backend "$backend"`](discovery_scale.py) | Optimized loopback trials, fresh versioned bucket for availability only |
 | What does storage handle during service joins, assignments, quorum writes and repair? | [`full_fleet.py --rate 1000 --production-archive --binary "$binary" --output "$out"`](full_fleet.py) | Local RustFS, 996 services. `--rejoin` suspends Foca before load. `--interrupt-repair` suspends during joint consensus, partitions another voter, restores quorum, throttles managed trust reads past expiry, restarts the controller and replays 140 commands. |
+| What do independent callers cost? | Add [`--reader-domains 100 --interrupt-repair`](full_fleet.py) to the preceding command. | One process, independent caller credentials, catalogs and execution domains. Providers share a catalog. Hot calls target one boot. Uniform and recovery calls use names with 32 active and 32 waiting slots per reader. |
 | Can shared batches reduce uniform GET + HEAD counts and read bytes after saturation? | [`discovery_scale.py --hybrid-load --sustained-overload --backend "$backend"`](discovery_scale.py) | Verify carried versions. Each of [600 bursts](../../crates/cellule/tests/support/cell_group_discovery_overload.rs) over 60 seconds must refuse 32 excess hot dials while serving 32 hot and 64 rotating requests. Both modes must repair both RF3 groups. |
 | Do 20 quorum receipts survive ten boot replacements in a minute and two RF3 repairs? | [`discovery_scale.py --hybrid-churn --backend "$backend"`](discovery_scale.py) | Active and suspended 1,000-owner loopback trials, versioned availability only |
 | Does one behavior of a shared group hold against a real store? | [`cell_groups.py`](#run-the-fixed-case-sets) | One native test process |

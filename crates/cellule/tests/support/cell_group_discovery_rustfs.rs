@@ -376,11 +376,18 @@ impl Meter {
             Err(error) => return Err(error.into()),
         };
         ensure!((1..=1000).contains(&rate));
+        if let Some(readers) = &load.readers {
+            ensure!(
+                readers.count() <= rate.min(100),
+                "more readers than callers"
+            );
+        }
         let mut committed = Vec::new();
         for name in ["idle", "hot", "uniform"] {
             sleep(Duration::from_secs(5)).await;
             check(monitors, revision, suspended)?;
             let before = load.catalog.object_traffic().activity;
+            let reader_before = load.readers.as_ref().map(|r| r.reads()).transpose()?;
             let window = self.begin(name);
             let mut workload = if name == "idle" {
                 sleep(Duration::from_secs(SECONDS as u64)).await;
@@ -413,11 +420,34 @@ impl Meter {
             let after = load.catalog.object_traffic().activity;
             let reads = |c: cellule::bucket::ObjectTraffic| c.gets + c.heads + c.lists;
             let trust = reads(after.managed_trust) - reads(before.managed_trust);
-            let phases = [
+            let mut phases = [
                 reads(after.client_resolve) - reads(before.client_resolve),
                 reads(after.client_confirm) - reads(before.client_confirm),
                 reads(after.server_admit) - reads(before.server_admit),
             ];
+            if let (Some(readers), Some(previous)) = (&load.readers, reader_before) {
+                ensure!(
+                    phases[0] == 0 && phases[1] == 0,
+                    "caller used the provider's catalog"
+                );
+                let mut deltas = Vec::new();
+                for (last, first) in readers.reads()?.into_iter().zip(previous) {
+                    let resolve = last[0]
+                        .checked_sub(first[0])
+                        .context("resolve read regression")?;
+                    let confirm = last[1]
+                        .checked_sub(first[1])
+                        .context("confirm read regression")?;
+                    ensure!(
+                        (resolve + confirm > 0) == (name != "idle"),
+                        "inactive reader or idle traffic"
+                    );
+                    phases[0] += resolve;
+                    phases[1] += confirm;
+                    deltas.push([resolve, confirm]);
+                }
+                workload["reader_phase_reads"] = json!(deltas);
+            }
             workload["assignment_reads"] = json!(phases.iter().sum::<u64>());
             workload["assignment_phase_reads"] = json!({
                 "resolve": phases[0], "confirm": phases[1], "admit": phases[2],
@@ -525,6 +555,9 @@ impl AssignmentLoad {
     pub(in super::super) async fn verify_processes(&self) -> Result<usize> {
         let targets = &self.targets;
         ensure!(targets.len() == 996);
+        if let Some(readers) = &self.readers {
+            return Box::pin(readers.verify_round(targets)).await;
+        }
         // Establish new authenticated connections to every original process.
         // Bound concurrent dials and drain each batch even if a call fails.
         for batch in targets.chunks(16) {
@@ -573,9 +606,11 @@ async fn assignments(
     let callers = rate.min(100);
     let burst = if hot { (rate / 50).max(1) } else { 1 };
     let capacity = Arc::new(tokio::sync::Semaphore::new(if hot { 28 } else { callers }));
+    let queued = load.readers.as_ref().map(|r| r.queued_dials());
     let mut tasks = Vec::new();
     for caller in 0..callers {
         let targets = load.targets.clone();
+        let readers = load.readers.clone();
         let capacity = capacity.clone();
         let work = async move {
             let mut times = Vec::new();
@@ -583,11 +618,19 @@ async fn assignments(
                 let due = start + (i / burst * burst * 1000 / rate) as u64;
                 asyncrt::sleep_until(due).await;
                 let _permit = capacity.acquire().await?;
-                let (resolver, addr, peer) = &targets[if hot { 0 } else { i % targets.len() }];
-                ApplicationProbe::assign(resolver, *addr, *peer)
-                    .await
-                    .with_context(|| format!("caller {caller} assignment {i}"))?;
-                times.push(mono_ms().saturating_sub(due));
+                let index = if let Some(readers) = &readers {
+                    readers
+                        .assign(caller % readers.count(), hot, &targets)
+                        .await
+                } else {
+                    let index = if hot { 0 } else { i % targets.len() };
+                    let (resolver, addr, peer) = &targets[index];
+                    ApplicationProbe::assign(resolver, *addr, *peer)
+                        .await
+                        .map(|_| index)
+                }
+                .with_context(|| format!("caller {caller} assignment {i}"))?;
+                times.push((mono_ms().saturating_sub(due), index));
             }
             Ok::<_, anyhow::Error>(times)
         };
@@ -601,18 +644,54 @@ async fn assignments(
     }
     let participants = tasks.len();
     let mut results = Vec::new();
-    for result in futures_util::future::join_all(tasks).await {
+    let mut hits = load
+        .readers
+        .as_ref()
+        .map(|r| vec![vec![0u32; load.targets.len()]; r.count()]);
+    for (caller, result) in futures_util::future::join_all(tasks)
+        .await
+        .into_iter()
+        .enumerate()
+    {
         let times = result??;
         ensure!(!times.is_empty());
-        results.extend(times);
+        for (elapsed, index) in times {
+            results.push(elapsed);
+            if let Some(rows) = &mut hits {
+                let reader = caller % rows.len();
+                rows[reader][index] += 1;
+            }
+        }
     }
     ensure!(results.len() == rate * SECONDS);
     results.sort_unstable();
-    Ok(json!({
+    let mut row = json!({
         "assignments":results.len(), "target_per_sec":rate,
         "callers":participants, "burst":burst,
         "p99_ms":results[(results.len() * 99).div_ceil(100) - 1],
-    }))
+    });
+    if let (Some(hits), Some(readers), Some(before)) = (hits, &load.readers, queued) {
+        for counts in &hits {
+            if hot {
+                ensure!(counts[0] > 0 && counts[1..].iter().all(|n| *n == 0));
+            } else {
+                ensure!(
+                    counts.iter().max().unwrap() - counts.iter().min().unwrap() <= 1,
+                    "uneven named rotation within a reader"
+                );
+            }
+        }
+        row["reader_hits"] = json!(hits);
+        let waits: Vec<_> = readers
+            .queued_dials()
+            .into_iter()
+            .zip(before)
+            .map(|(a, b)| a - b)
+            .collect();
+        row["reader_queued_dials"] = json!(waits);
+        row["resolution"] = json!(if hot { "exact" } else { "named" });
+    }
+    Ok(row)
 }
 
 async fn commands(
