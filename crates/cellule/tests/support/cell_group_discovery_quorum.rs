@@ -50,6 +50,16 @@ use service_fleet::{Services, Workload};
 #[path = "cell_group_discovery_rejoin.rs"]
 mod rejoin;
 
+#[path = "cell_group_discovery_interruption.rs"]
+mod interruption;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Trial {
+    Active,
+    Targeted,
+    Interrupted,
+}
+
 type Issuer = rcgen::CertifiedIssuer<'static, rcgen::KeyPair>;
 
 // Force a publication after witness confirmation but before exclusion.
@@ -125,7 +135,7 @@ async fn suspended_discovery_ports_stay_with_their_fixture() -> Result<()> {
 #[test]
 #[ignore = "1,000 live Foca owners sharing one catalog with two RF3 groups and a repair spare"]
 fn thousand_live_owners_rotate_repair_and_remove() -> Result<()> {
-    large_trial(false, 1)
+    large_trial(Trial::Active, 1)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
@@ -134,7 +144,7 @@ async fn live_owners_rotate_repair_and_remove() -> Result<()> {
     run(
         4,
         Services::None,
-        false,
+        Trial::Active,
         1,
         tokio::runtime::Handle::current(),
     )
@@ -147,7 +157,7 @@ async fn targeted_fallback_rejoins_after_managed_voter_loss() -> Result<()> {
     run(
         4,
         Services::None,
-        true,
+        Trial::Targeted,
         1,
         tokio::runtime::Handle::current(),
     )
@@ -157,7 +167,7 @@ async fn targeted_fallback_rejoins_after_managed_voter_loss() -> Result<()> {
 #[test]
 #[ignore = "stop 1,000 listeners during two-group repair and resume survivors"]
 fn thousand_targeted_fallback_rejoins_after_managed_voter_loss() -> Result<()> {
-    large_trial(true, 1)
+    large_trial(Trial::Targeted, 1)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
@@ -166,7 +176,7 @@ async fn partitioned_owners_repair_across_three_partitions() -> Result<()> {
     run(
         12,
         Services::None,
-        false,
+        Trial::Active,
         3,
         tokio::runtime::Handle::current(),
     )
@@ -179,7 +189,7 @@ async fn partitioned_owners_rejoin_after_managed_voter_loss() -> Result<()> {
     run(
         12,
         Services::None,
-        true,
+        Trial::Targeted,
         3,
         tokio::runtime::Handle::current(),
     )
@@ -189,13 +199,13 @@ async fn partitioned_owners_rejoin_after_managed_voter_loss() -> Result<()> {
 #[test]
 #[ignore = "1,000 live owners in seven gossip partitions sharing two RF3 groups"]
 fn thousand_partitioned_owners_rotate_repair_and_remove() -> Result<()> {
-    large_trial(false, 7)
+    large_trial(Trial::Active, 7)
 }
 
 #[test]
 #[ignore = "disable and rejoin seven gossip partitions across a managed voter loss"]
 fn thousand_partitioned_owners_rejoin_after_managed_voter_loss() -> Result<()> {
-    large_trial(true, 7)
+    large_trial(Trial::Targeted, 7)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
@@ -204,7 +214,7 @@ async fn service_only_owners_stay_out_of_repair_and_voting() -> Result<()> {
     run(
         12,
         Services::Mixed(24),
-        false,
+        Trial::Active,
         3,
         tokio::runtime::Handle::current(),
     )
@@ -214,7 +224,7 @@ async fn service_only_owners_stay_out_of_repair_and_voting() -> Result<()> {
 #[test]
 #[ignore = "1,024 service-only owners and 16 managed registrations during voter loss"]
 fn service_only_fleet_repairs_across_seven_partitions() -> Result<()> {
-    pooled_trial(12, Services::Mixed(1024), false, 7)
+    pooled_trial(12, Services::Mixed(1024), Trial::Active, 7)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
@@ -223,7 +233,7 @@ async fn named_service_calls_rotate_through_repair_and_withdrawal() -> Result<()
     run(
         12,
         Services::Registered(24),
-        false,
+        Trial::Active,
         3,
         tokio::runtime::Handle::current(),
     )
@@ -233,7 +243,7 @@ async fn named_service_calls_rotate_through_repair_and_withdrawal() -> Result<()
 #[test]
 #[ignore = "register and withdraw 1,024 live services around a two-group repair"]
 fn listener_registered_services_repair_across_seven_partitions() -> Result<()> {
-    pooled_trial(12, Services::Registered(1024), false, 7)
+    pooled_trial(12, Services::Registered(1024), Trial::Active, 7)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
@@ -242,7 +252,7 @@ async fn named_services_rejoin_with_repaired_voters() -> Result<()> {
     run(
         12,
         Services::Registered(24),
-        true,
+        Trial::Targeted,
         3,
         tokio::runtime::Handle::current(),
     )
@@ -252,7 +262,7 @@ async fn named_services_rejoin_with_repaired_voters() -> Result<()> {
 #[test]
 #[ignore = "984 named services and 16 managed boots through suspension, repair and rejoin"]
 fn thousand_named_services_and_voters_rejoin_across_seven_partitions() -> Result<()> {
-    pooled_trial(12, Services::Registered(984), true, 7)
+    pooled_trial(12, Services::Registered(984), Trial::Targeted, 7)
 }
 
 #[test]
@@ -261,7 +271,7 @@ fn rustfs_all_paths_thousand() -> Result<()> {
     pooled_trial(
         0,
         Services::Full(service_fleet::benchmark::Meter::default()),
-        false,
+        Trial::Active,
         7,
     )
 }
@@ -272,7 +282,31 @@ fn rustfs_all_paths_thousand_rejoin() -> Result<()> {
     pooled_trial(
         0,
         Services::Full(service_fleet::benchmark::Meter::default()),
-        true,
+        Trial::Targeted,
+        7,
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+#[ignore = "suspend discovery and restart the recovery controller in joint consensus"]
+async fn interrupt_joint_repair_and_rejoin() -> Result<()> {
+    run(
+        12,
+        Services::None,
+        Trial::Interrupted,
+        3,
+        tokio::runtime::Handle::current(),
+    )
+    .await
+}
+
+#[test]
+#[ignore = "requires private RustFS buckets for interrupted joint repair and Foca rejoin"]
+fn rustfs_all_paths_thousand_interrupted() -> Result<()> {
+    pooled_trial(
+        0,
+        Services::Full(service_fleet::benchmark::Meter::default()),
+        Trial::Interrupted,
         7,
     )
 }
@@ -306,47 +340,47 @@ async fn rustfs_carried_heartbeat_rechecks_original_version() -> Result<()> {
 #[test]
 #[ignore = "requires a private versioned loopback RustFS bucket"]
 fn rustfs_hybrid_smoke() -> Result<()> {
-    pooled_trial(0, Services::Hybrid(32), false, 3)
+    pooled_trial(0, Services::Hybrid(32), Trial::Active, 3)
 }
 
 #[test]
 #[ignore = "996 services and four managed hosts, versioned loopback RustFS heartbeats"]
 fn rustfs_hybrid_thousand() -> Result<()> {
-    pooled_trial(0, Services::Hybrid(996), false, 7)
+    pooled_trial(0, Services::Hybrid(996), Trial::Active, 7)
 }
 
 #[test]
 #[ignore = "same 1,000 owners and backend using individual heartbeats"]
 fn rustfs_individual_thousand() -> Result<()> {
-    pooled_trial(0, Services::Individual(996), false, 7)
+    pooled_trial(0, Services::Individual(996), Trial::Active, 7)
 }
 
 #[test]
 #[ignore = "disable all service and managed listeners during RF3 repair with a versioned RustFS bucket"]
 fn rustfs_hybrid_suspended_smoke() -> Result<()> {
-    pooled_trial(0, Services::Hybrid(32), true, 3)
+    pooled_trial(0, Services::Hybrid(32), Trial::Targeted, 3)
 }
 
 #[test]
 #[ignore = "disable all 1,000 listeners during RF3 repair with a versioned RustFS bucket"]
 fn rustfs_hybrid_suspended_thousand() -> Result<()> {
-    pooled_trial(0, Services::Hybrid(996), true, 7)
+    pooled_trial(0, Services::Hybrid(996), Trial::Targeted, 7)
 }
 
 #[test]
 #[ignore = "1% live service churn with quorum writes and versioned RustFS"]
 fn rustfs_churn_thousand() -> Result<()> {
-    pooled_trial(0, Services::Churn, false, 7)
+    pooled_trial(0, Services::Churn, Trial::Active, 7)
 }
 
 #[test]
 #[ignore = "1% service churn with all gossip suspended and versioned RustFS"]
 fn rustfs_churn_thousand_targeted() -> Result<()> {
-    pooled_trial(0, Services::Churn, true, 7)
+    pooled_trial(0, Services::Churn, Trial::Targeted, 7)
 }
 
 macro_rules! load_case {
-    ($name:ident, $batch:literal, $shared:literal, $fallback:literal) => {
+    ($name:ident, $batch:literal, $shared:literal, $trial:expr) => {
         #[test]
         #[ignore = "996 application endpoints and 100 callers on an isolated RustFS bucket"]
         fn $name() -> Result<()> {
@@ -356,29 +390,49 @@ macro_rules! load_case {
                     batch: $batch,
                     shared: $shared,
                 },
-                $fallback,
+                $trial,
                 7,
             )
         }
     };
 }
-load_case!(rustfs_load_individual_direct, false, false, false);
-load_case!(rustfs_load_individual_shared, false, true, false);
-load_case!(rustfs_load_batch_direct, true, false, false);
-load_case!(rustfs_load_batch_shared, true, true, false);
-load_case!(rustfs_load_individual_direct_targeted, false, false, true);
-load_case!(rustfs_load_individual_shared_targeted, false, true, true);
-load_case!(rustfs_load_batch_direct_targeted, true, false, true);
-load_case!(rustfs_load_batch_shared_targeted, true, true, true);
+load_case!(rustfs_load_individual_direct, false, false, Trial::Active);
+load_case!(rustfs_load_individual_shared, false, true, Trial::Active);
+load_case!(rustfs_load_batch_direct, true, false, Trial::Active);
+load_case!(rustfs_load_batch_shared, true, true, Trial::Active);
+load_case!(
+    rustfs_load_individual_direct_targeted,
+    false,
+    false,
+    Trial::Targeted
+);
+load_case!(
+    rustfs_load_individual_shared_targeted,
+    false,
+    true,
+    Trial::Targeted
+);
+load_case!(
+    rustfs_load_batch_direct_targeted,
+    true,
+    false,
+    Trial::Targeted
+);
+load_case!(
+    rustfs_load_batch_shared_targeted,
+    true,
+    true,
+    Trial::Targeted
+);
 
 /// Keep the same ten workers, but don't queue four hosts' lease renewals
 /// behind the other 996 machines' gossip. The actual managed owners still
 /// run with their storage hosts. Join the domain before dropping either pool.
-fn large_trial(fallback: bool, partitions: u16) -> Result<()> {
-    pooled_trial(996, Services::None, fallback, partitions)
+fn large_trial(trial: Trial, partitions: u16) -> Result<()> {
+    pooled_trial(996, Services::None, trial, partitions)
 }
 
-fn pooled_trial(count: u128, services: Services, fallback: bool, partitions: u16) -> Result<()> {
+fn pooled_trial(count: u128, services: Services, trial: Trial, partitions: u16) -> Result<()> {
     let remote = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(8)
         .enable_all()
@@ -390,7 +444,7 @@ fn pooled_trial(count: u128, services: Services, fallback: bool, partitions: u16
     hosts.block_on(Box::pin(run(
         count,
         services,
-        fallback,
+        trial,
         partitions,
         remote.handle().clone(),
     )))
@@ -399,10 +453,11 @@ fn pooled_trial(count: u128, services: Services, fallback: bool, partitions: u16
 async fn run(
     count: u128,
     services: Services,
-    fallback: bool,
+    trial: Trial,
     partitions: u16,
     remote: tokio::runtime::Handle,
 ) -> Result<()> {
+    let fallback = trial == Trial::Targeted;
     if let Ok(filter) = tracing_subscriber::EnvFilter::try_from_default_env() {
         let _ = tracing_subscriber::fmt()
             .with_env_filter(filter)
@@ -465,7 +520,7 @@ async fn run(
             .collect::<Result<_>>()?,
     );
     let domain = first.domain.clone();
-    let result = Box::pin(boot(first, ca, count, services, fallback, remote)).await;
+    let result = Box::pin(boot(first, ca, count, services, trial, remote)).await;
     domain.shutdown().await;
     result
 }
@@ -475,9 +530,10 @@ async fn boot(
     ca: Arc<Issuer>,
     count: u128,
     services: Services,
-    fallback: bool,
+    trial: Trial,
     remote: tokio::runtime::Handle,
 ) -> Result<()> {
+    let fallback = trial == Trial::Targeted;
     let mut owners = Vec::new();
     let mut keys = Vec::new();
     for n in 1..=count {
@@ -589,7 +645,7 @@ async fn boot(
                             rx,
                             monitors,
                             &ca,
-                            fallback,
+                            trial,
                             None,
                             (&mut expected, load),
                         ))
@@ -626,7 +682,7 @@ async fn boot(
                             rx,
                             monitors,
                             &ca,
-                            fallback,
+                            trial,
                             challenge,
                             (&mut expected, load),
                         ))
@@ -636,7 +692,7 @@ async fn boot(
                 },
             ))
             .await??;
-        if !fallback {
+        if trial == Trial::Active {
             Box::pin(replace_after_removal(&catalog, &auth, previous, spec)).await?;
         }
         Ok::<_, anyhow::Error>(())
@@ -652,10 +708,11 @@ async fn exercise(
     rx: watch::Receiver<Trust>,
     mut monitors: Vec<Monitor>,
     ca: &Issuer,
-    fallback: bool,
+    trial: Trial,
     challenge: Option<super::partition_tests::Challenge>,
     (services, load): (&mut [super::Peer], Option<Workload>),
 ) -> Result<()> {
+    let fallback = trial == Trial::Targeted;
     let second = Box::pin(activate_additional_group(cluster, "second-archive", 0, 3)).await?;
     let histories = [cluster.history, second];
     ensure!(second.namespace != cluster.history.namespace);
@@ -915,10 +972,9 @@ async fn exercise(
             Workload::Load(load) => Box::pin(load.run(&before, revision, fallback)).await?,
             Workload::Full(load, meter) => {
                 let committed =
-                    Box::pin(meter.run(&load, &before, revision, &observer, &seeds, fallback))
-                        .await?;
+                    Box::pin(meter.run(&load, &before, revision, &observer, &seeds, trial)).await?;
                 repair = Some(meter.begin("repair"));
-                if fallback {
+                if trial != Trial::Active {
                     recovery = Some((load, meter, committed));
                 }
             }
@@ -967,20 +1023,25 @@ async fn exercise(
         calls: AtomicUsize::new(0),
         closed_evidence: (managed_total <= 64).then(Default::default),
     });
-    let renewal = (total == 8 && !fallback).then(|| {
+    let renewal = (total == 8 && trial == Trial::Active).then(|| {
         Arc::new(RenewDuringAdmission {
             platform: platform.clone(),
             owner: monitors[0].clone(),
             admissions: AtomicUsize::new(0),
         })
     });
-    let worker = if let Some(race) = &renewal {
+    let mut incident = (trial == Trial::Interrupted)
+        .then(|| interruption::Incident::new(&inputs, &observer, obsolete));
+    let worker = if let Some(case) = &incident {
+        case.start(&platform, &verifier).await?
+    } else if let Some(race) = &renewal {
         start(&f.catalog, &observer, &inputs, race, &verifier).await?
     } else {
         start(&f.catalog, &observer, &inputs, &platform, &verifier).await?
     };
+    let mut worker = Some(worker);
     let completed = async {
-        wait(&worker, |status| {
+        wait(worker.as_ref().context("running controller")?, |status| {
             status.failure_detection.as_ref().is_some_and(|view| {
                 view.nodes.len() == managed_total - 1
                     && view.nodes.iter().filter(|n| n.active).count() == 3
@@ -999,7 +1060,21 @@ async fn exercise(
         })
         .await?;
         ensure!(platform.contexts.lock().unwrap().is_empty());
-        wait(&worker, |status| {
+        if let Some(case) = &mut incident {
+            let mut survivors = monitors.clone();
+            survivors.extend(cluster.hosts.iter().map(RaftCells::discovery_monitor));
+            Box::pin(case.interrupt(
+                &mut worker,
+                &seeds,
+                &survivors,
+                &platform,
+                &verifier,
+                recovery.as_ref().map(|(load, _, _)| load),
+            ))
+            .await?;
+        }
+        let controller = worker.as_ref().context("recovery controller")?;
+        wait(controller, |status| {
             status.failure_recovery.as_ref().is_some_and(|r| {
                 r.phase == FleetFailureRecoveryPhase::Removed
                     && r.removed_revision.is_some()
@@ -1007,10 +1082,16 @@ async fn exercise(
                     && r.total_histories == 2
             })
         })
-        .await
+        .await?;
+        if let Some(case) = &incident {
+            case.verify_settlement(controller, &platform)?;
+        }
+        Ok::<_, anyhow::Error>(())
     }
     .await;
-    worker.shutdown().await;
+    if let Some(controller) = worker {
+        controller.shutdown().await;
+    }
     completed.with_context(|| format!("controller host closed={}", voter.is_closed()))?;
     if let Some(race) = renewal {
         ensure!(race.admissions.load(Ordering::Acquire) == 1);
@@ -1075,16 +1156,19 @@ async fn exercise(
     ensure!(inventory.histories() == 2);
     eprintln!("verified two repaired RF3 groups, four cell receipts and terminal removal");
     if let Some(window) = repair {
-        window
-            .finish(serde_json::json!({"groups": 2, "receipts": 4}))
-            .await?;
+        let mut work = serde_json::json!({"groups": 2, "receipts": 4});
+        if let Some(case) = &incident {
+            work["interruption"] = case.summary();
+        }
+        window.finish(work).await?;
     }
     if let Some(writes) = writes {
         Box::pin(writes.replay(&observer, &seeds)).await?;
     }
     monitors.extend(cluster.hosts.iter().map(RaftCells::discovery_monitor));
     let mut required_revision = receipt.applied_revision();
-    let recovery = recovery.map(|(load, meter, committed)| meter.rejoin(load, committed));
+    let recovery =
+        recovery.map(|(load, meter, committed)| meter.rejoin(load, committed, incident.is_some()));
     let checks = rejoin::Checks {
         hosts: &cluster.hosts,
         origin: &observer,
@@ -1093,10 +1177,11 @@ async fn exercise(
         seeds: &seeds,
         named,
         recovery: recovery.as_ref(),
+        incident: incident.as_ref(),
     };
     let mut baseline = Vec::new();
     let mut last_resume = None;
-    if fallback {
+    if trial != Trial::Active {
         // The safety poll must still invalidate the removed boot on every
         // owner while all Foca transport, timers and hints are absent.
         tokio::time::timeout(TIMEOUT * 6, async {
@@ -1214,7 +1299,7 @@ async fn exercise(
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
         ensure!(service_boots.is_empty());
-        if mixed_fallback {
+        if !services.is_empty() {
             eprintln!(
                 "verified {} unchanged service boots outside the managed roster after resume",
                 services.len()
@@ -1236,7 +1321,7 @@ async fn exercise(
         ensure!(observation.fleet_boot.as_ref() == Some(&original));
     }
     ensure!(monitors.len() == total - 1);
-    if fallback {
+    if trial != Trial::Active {
         Box::pin(super::partition_tests::after_resume(
             &rx,
             &monitors,
@@ -1251,7 +1336,7 @@ async fn exercise(
             .await
             .context("after isolated removal")?;
     }
-    if fallback {
+    if trial != Trial::Active {
         ensure!(baseline.len() == monitors.len());
         Box::pin(checks.verify(rejoin::Stage::Converged)).await?;
         if let Some(recovery) = recovery {

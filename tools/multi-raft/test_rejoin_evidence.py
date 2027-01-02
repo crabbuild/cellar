@@ -87,7 +87,42 @@ def rustfs():
     return output
 
 
+def interrupted():
+    output = rustfs().replace(evidence.RUSTFS_REJOIN, evidence.RUSTFS_INTERRUPTED)
+    output = output.replace("all 1000 Foca listeners suspended before loss\n", "")
+    marker = "all-paths start repair"
+    output = output.replace(marker, marker + """
+repair Witnessed: verified 4 quorum writes across 2 groups
+repair Joint: verified 4 quorum writes across 2 groups, group 1 joint at revision 84
+repair interrupted: 999 listeners suspended with joint reservation retained and controller stopped
+repair interrupted: verified 996 original service process echoes
+repair Suspended: verified 4 quorum writes across 2 groups, group 1 joint at revision 84
+repair Restarted: verified 4 quorum writes across 2 groups, group 1 joint at revision 84
+repair Second: verified 4 quorum writes across 2 groups, group 0 joint at revision 90
+repair restarted: verified original operation, 1 isolation and 2 settled movements""")
+    for group in range(2):
+        line = f"rejoin Suspended: verified 60 pre-loss receipts on voter 4 for group {group}"
+        output = output.replace(line, line + "\n" + line.replace("60 pre-loss", "10 repair"))
+    return output
+
+
 class RejoinEvidenceTests(unittest.TestCase):
+    def test_restart_must_keep_the_same_joint_cut_and_cover_both_replacements(self):
+        trial = interrupted()
+        report = evidence.trial(trial, 7, rustfs=True, interrupted=True)
+        self.assertEqual(report["interruption"]["joint_revisions"], {"0": 90, "1": 84})
+        for old, new in (("84", "85"), ("1 joint", "0 joint"), ("0 joint", "1 joint"),
+                         ("1 isolation", "2 isolations"), ("2 settled", "1 settled"),
+                         ("10 repair", "9 repair"), ("999 listeners", "998 listeners"),
+                         ("repair Restarted:", "repair Suspended:"), ("Witnessed:", "Joint:"),
+                         ("repair interrupted: verified 996", "repair interrupted: verified 995"),
+                         ("all-paths start repair", "all 1000 Foca listeners suspended before loss\nall-paths start repair"),
+                         ("test " + evidence.RUSTFS_INTERRUPTED, "test " + evidence.RUSTFS_REJOIN)):
+            with self.subTest(old=old), self.assertRaises(ValueError):
+                evidence.trial(trial.replace(old, new, 1), 7, rustfs=True, interrupted=True)
+        with self.assertRaises(ValueError):
+            evidence.trial(trial, 7, interrupted=True)
+
     def test_full_storage_rejoin_requires_ordered_process_and_quorum_proofs(self):
         trial = rustfs()
         result = evidence.trial(trial, 7, rustfs=True)

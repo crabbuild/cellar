@@ -20,6 +20,7 @@ pub(super) struct Checks<'a> {
     pub seeds: &'a [SeededCells],
     pub named: Option<Arc<AtomicUsize>>,
     pub recovery: Option<&'a service_fleet::benchmark::Recovery>,
+    pub incident: Option<&'a interruption::Incident>,
 }
 
 impl Checks<'_> {
@@ -53,7 +54,8 @@ impl Checks<'_> {
                     )
                     .await
                     .with_context(|| format!("{stage:?} write group {group} cell {i}"))?;
-                let load_writes = self.recovery.map_or(0, |r| r.load_writes(i));
+                let load_writes = self.recovery.map_or(0, |r| r.load_writes(i))
+                    + self.incident.map_or(0, |case| case.writes_per_cell(i));
                 ensure!(
                     receipt.id == id
                         && receipt.durability == Durability::Quorum
@@ -74,6 +76,11 @@ impl Checks<'_> {
                 if matches!(stage, Stage::Suspended) && i == 0 {
                     if let Some(recovery) = self.recovery {
                         Box::pin(recovery.replay_load(replacement, &write, group)).await?;
+                    }
+                }
+                if matches!(stage, Stage::Suspended) && i == 1 {
+                    if let Some(case) = self.incident {
+                        Box::pin(case.replay(replacement, group, &write)).await?;
                     }
                 }
                 let replay = handle

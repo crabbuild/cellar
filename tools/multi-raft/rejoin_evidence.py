@@ -10,14 +10,40 @@ import sys
 import discovery_scale as scale
 
 RUSTFS_REJOIN = "raft::discovery::quorum_tests::rustfs_all_paths_thousand_rejoin"
+RUSTFS_INTERRUPTED = "raft::discovery::quorum_tests::rustfs_all_paths_thousand_interrupted"
 
 
-def trial(output, partitions, *, mixed=False, rustfs=False):
+def interruption(take):
+    def batch(stage):
+        [pair] = take(rf"repair {stage}: verified 4 quorum writes across 2 groups, "
+                      r"group ([01]) joint at revision ([1-9]\d*)")
+        return tuple(map(int, pair))
+
+    take("repair Witnessed: verified 4 quorum writes across 2 groups")
+    first = batch("Joint")
+    take("repair interrupted: 999 listeners suspended with joint reservation retained and controller stopped")
+    take("repair interrupted: verified 996 original service process echoes")
+    if batch("Suspended") != first or batch("Restarted") != first:
+        raise ValueError("Joint membership changed across the controller restart")
+    second = batch("Second")
+    if second[0] == first[0]:
+        raise ValueError("Missing joint writes for the other group")
+    take("repair restarted: verified original operation, 1 isolation and 2 settled movements")
+    return dict(joint_revisions={str(group): revision for group, revision in (first, second)},
+                interrupted_group=first[0], suspended=999, process_echoes=996,
+                quorum_writes=20, repair_replays=20, isolations=1, settled_movements=2)
+
+
+def trial(output, partitions, *, mixed=False, rustfs=False, interrupted=False):
+    if interrupted and not rustfs:
+        raise ValueError("Interrupted recovery requires the full storage profile")
     cases = {1: scale.FALLBACK_LOOPBACK, 7: scale.PARTITION_FALLBACK}[partitions]
     if mixed or rustfs:
         if partitions != 7 or mixed == rustfs:
             raise ValueError("Expected one service profile across seven partitions")
         cases = (RUSTFS_REJOIN,) if rustfs else scale.NAMED_REJOIN
+        if interrupted:
+            cases = (RUSTFS_INTERRUPTED,)
     scale.verify(output, cases)
     suffix = "" if partitions == 1 else " across 7 partitions"
     cursor = 0
@@ -38,6 +64,8 @@ def trial(output, partitions, *, mixed=False, rustfs=False):
             if stage == "Suspended":
                 for group in range(2):
                     take(f"rejoin Suspended: verified 60 pre-loss receipts on voter 4 for group {group}")
+                    if interrupted:
+                        take(f"rejoin Suspended: verified 10 repair receipts on voter 4 for group {group}")
             calls[stage] = 996
         elif mixed:
             [pair] = take(rf"named {stage}: completed echoes advanced from (\d+) to (\d+)")
@@ -71,12 +99,17 @@ def trial(output, partitions, *, mixed=False, rustfs=False):
         initial, rotated = (b.groups() for b in boundaries[-2:])
     else:
         initial, rotated = take(convergence, 2)
-    take("all 1000 Foca listeners suspended before loss")
+    if not interrupted:
+        take("all 1000 Foca listeners suspended before loss")
+    elif "Foca listeners suspended before loss" in output:
+        raise ValueError("Interrupted trial suspended before voter loss")
     if rustfs:
         for name in ("idle", "hot", "uniform", "repair"):
             take("all-paths start " + name)
             if name != "repair":
                 take(r'verified fleet S3 .*"window": *"' + name + '".*')
+    if interrupted:
+        incident = interruption(take)
     take("verified two repaired RF3 groups, four cell receipts and terminal removal")
     if rustfs:
         take(r'verified fleet S3 .*"window": *"repair".*')
@@ -144,7 +177,8 @@ def trial(output, partitions, *, mixed=False, rustfs=False):
             raise ValueError("Incomplete named service coverage or heartbeat renewal")
         services = dict(boots=984, named_echoes=int(total), stages=calls,
                         minimum_heartbeat_sequence=int(minimum), withdrawn=984)
-    return dict(partitions=partitions, survivors=999, later_revision=int(advanced), services=services,
+    return dict(**({"interruption": incident} if interrupted else {}),
+                partitions=partitions, survivors=999, later_revision=int(advanced), services=services,
                 from_final_resume_start=view,
                 full_convergence_ms=dict(initial=int(initial[0]), rotated=int(rotated[0]),
                                          after_last_resume=int(resumed)),

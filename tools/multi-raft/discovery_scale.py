@@ -190,6 +190,7 @@ SCALE = (
     "raft::discovery::service_owner_tests::watch_tests::watch_resynchronizes_after_overflow_while_selection_continues",
     "raft::discovery::quorum_tests::partitioned_owners_repair_across_three_partitions",
     "raft::discovery::quorum_tests::partitioned_owners_rejoin_after_managed_voter_loss",
+    "raft::discovery::quorum_tests::interrupt_joint_repair_and_rejoin",
     "raft::discovery::quorum_tests::live_owners_rotate_repair_and_remove",
     "raft::discovery::quorum_tests::targeted_fallback_rejoins_after_managed_voter_loss",
     "raft::discovery::tests::thousand_instances_converge_from_sparse_seeds_after_partition",

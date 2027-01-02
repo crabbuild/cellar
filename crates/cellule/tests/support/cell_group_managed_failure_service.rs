@@ -232,10 +232,29 @@ pub(super) async fn start(
     platform: &Arc<impl FleetFailureRecoveryPlatform + 'static>,
     verifier: &FleetGroupArchiveVerifier,
 ) -> Result<FleetMovementService> {
+    start_with_movement(
+        catalog,
+        observer,
+        inputs,
+        inputs.clone(),
+        platform,
+        verifier,
+    )
+    .await
+}
+
+pub(super) async fn start_with_movement(
+    catalog: &FleetCatalog,
+    observer: &RaftCells,
+    inputs: &Arc<Inputs>,
+    movement: Arc<dyn FleetMovementEvidence>,
+    platform: &Arc<impl FleetFailureRecoveryPlatform + 'static>,
+    verifier: &FleetGroupArchiveVerifier,
+) -> Result<FleetMovementService> {
     Ok(catalog
         .start_failure_recovery_service(
             observer.clone(),
-            inputs.clone(),
+            movement,
             inputs.clone(),
             platform.clone(),
             options(),

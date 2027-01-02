@@ -66,6 +66,29 @@ class FleetTraffic(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "breakdown"):
             full_fleet.rates(sample, 100, True)
 
+    def test_interrupted_repair_requires_commands_and_replays_in_separate_windows(self):
+        repair = self.sample("repair")
+        resume = self.sample("rejoin")
+        work = dict(assignments=996, quorum_writes=20, joint_groups=2)
+        for row in (repair, resume):
+            with self.assertRaises(ValueError):
+                full_fleet.rates(row, 100, interrupted=True)
+        repair["workload"]["interruption"] = work
+        resume["workload"]["repair_replays"] = 20
+        for row in (repair, resume):
+            full_fleet.rates(row, 100, interrupted=True)
+            with self.assertRaises(ValueError):
+                full_fleet.rates(row, 100)
+        for key, n in work.items():
+            bad = repair["workload"] | {"interruption": work | {key: n - 1}}
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                full_fleet.rates(repair | {"workload": bad}, 100, interrupted=True)
+        resume["workload"]["repair_replays"] = 19
+        with self.assertRaisesRegex(ValueError, "S3 rejoin"):
+            full_fleet.rates(resume, 100, interrupted=True)
+        with self.assertRaisesRegex(ValueError, "suspension point"):
+            full_fleet.verify("", 100, interrupted=True, rejoin=True)
+
     def test_serial_admissions_use_nearest_rank_and_count_slow_joins(self):
         launch = "registered 996 live services, 0 prepublished, launch 250000 ms"
         samples = [5100] * 9 + [150] * 987
