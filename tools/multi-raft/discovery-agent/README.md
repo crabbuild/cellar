@@ -22,6 +22,11 @@ gossip suspension, one-caller and whole-directory refusal, a hot provider,
 a process pause and same-name replacement. A separate request loses its
 reply after handler entry and must remain ambiguous without replay.
 
+- Add `--calls 64 --burst 16` with one caller to compare the serial `hot`
+  window with four waves of concurrent calls to the same provider. Compare
+  `reads_per_success` and `latency_us` in both windows. Use a divisor of
+  the call count with at most 16 calls per caller and 32 across all callers.
+
 - Use `--network-faults` to delay, drop and resume inbound gossip connections
   at one provider through a [loopback relay](../discovery_relay.py). It passes
   opaque TLS bytes. Application sockets stay connected directly.

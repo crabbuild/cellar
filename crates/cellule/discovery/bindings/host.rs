@@ -63,6 +63,7 @@ impl Host {
             imports.insert(
                 target.clone(),
                 Import {
+                    selection: Default::default(),
                     router: config
                         .routers
                         .get(&target)
@@ -124,6 +125,7 @@ impl Host {
             "empty Fleet service configuration"
         );
         let directory = Arc::new(Directory {
+            verification: Default::default(),
             split_depth: config.split_depth,
             limit: config.limit,
             drain: config.drain,

@@ -151,11 +151,61 @@ pub(crate) struct Assignment {
     permits: Permits,
 }
 
+#[derive(PartialEq, Eq)]
+enum Phase {
+    AfterChallenge,
+    BeforeProof,
+    BeforeDispatch,
+}
+
+type Leases = (authority::Deadline, authority::Deadline);
+
+#[derive(Default)]
+pub(super) struct Verification(group::Reads<(Phase, Row, Process), Leases>);
+
 impl Directory {
-    async fn connect(&self, row: &Row) -> Result<tokio_rustls::client::TlsStream<TcpStream>> {
+    // Verify exactly the same signed publication and processes in a single
+    // phase. Each connection authenticates its own TLS channel and repeats
+    // its local admission checks after waiting for the shared observation.
+    async fn verify_pair(
+        &self,
+        phase: Phase,
+        row: &Row,
+        caller: &Process,
+        busy: bool,
+    ) -> Result<Leases> {
+        let bucket = self.bucket.clone();
+        let key = (phase, row.clone(), caller.clone());
+        let (target, source) = (row.clone(), caller.clone());
+        let (provider, consumer) = self
+            .verification
+            .0
+            .observe(key, busy, async move {
+                let provider = target.confirm(&bucket).await?;
+                let consumer = source.verify(&bucket).await?;
+                Ok((provider, consumer))
+            })
+            .await?;
+        ensure!(row.endpoint.unexpired(), "expired Fleet workload");
+        provider.check()?;
+        consumer.check()?;
+        Ok((provider, consumer))
+    }
+
+    fn busy(&self) -> bool {
+        self.calls.available_permits() + 1 < self.limit
+    }
+
+    async fn connect(
+        &self,
+        import: &Import,
+        row: &Row,
+    ) -> Result<tokio_rustls::client::TlsStream<TcpStream>> {
         row.authenticate()?;
         let end = &row.endpoint;
-        let before = end.process.verify(&self.bucket).await?;
+        let before = import
+            .before_dial(&self.bucket, &end.process, self.busy())
+            .await?;
         let name = rustls::pki_types::ServerName::try_from(end.name.clone())?;
         let socket = TcpStream::connect(end.address).await?;
         socket.set_nodelay(true)?;
@@ -180,9 +230,8 @@ impl Directory {
         stream.read_exact(&mut answer).await?;
         end.process
             .authenticate(&("provider", channel, row, &self.local), &answer)?;
-        let current = row.confirm(&self.bucket).await?;
-        self.local.verify(&self.bucket).await?.check()?;
-        current.check()?;
+        self.verify_pair(Phase::AfterChallenge, row, &self.local, self.busy())
+            .await?;
         before.check()?;
         self.check()?;
         Ok(stream)
@@ -237,7 +286,7 @@ impl Directory {
                     };
                 attempts += 1;
                 if let Ok(Ok(stream)) =
-                    asyncrt::timeout(Duration::from_secs(1), self.connect(&row)).await
+                    asyncrt::timeout(Duration::from_secs(1), self.connect(import, &row)).await
                 {
                     assignment.verified();
                     return Ok(Assignment {
@@ -414,8 +463,10 @@ impl Directory {
             &hex::decode(signature)?,
         )?;
         let _slot = instance.slots.try_acquire()?;
-        let provider = row.confirm(&self.bucket).await?;
-        let consumer = caller.verify(&self.bucket).await?;
+        let busy = || instance.slots.available_permits() + 1 < self.limit;
+        let (provider, consumer) = self
+            .verify_pair(Phase::BeforeProof, &row, &caller, busy())
+            .await?;
         let proof = authority::sign(&("provider", channel, &row, &caller))?;
         provider.check()?;
         consumer.check()?;
@@ -430,9 +481,8 @@ impl Directory {
             Handler::Protobuf(_) => None,
         };
         let admission = async {
-            let provider_now = row.confirm(&self.bucket).await?;
-            caller.verify(&self.bucket).await?.check()?;
-            provider_now.check()?;
+            self.verify_pair(Phase::BeforeDispatch, &row, &caller, busy())
+                .await?;
             provider.check()?;
             consumer.check()?;
             check()

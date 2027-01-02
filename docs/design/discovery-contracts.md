@@ -147,10 +147,10 @@ equal choices. For an exact peer, bypass the name index. Share concurrent
 reads only for compatible authorization contexts. All attempts share the
 caller's original deadline and a bounded retry budget.
 
-- Ordinary Fleet remembers empty publication roots only to order reads.
-  Without zone affinity every root leads within 64 assignments. Each
-  assignment still checks fresh publication and lease evidence before
-  dialing and after the challenge, independently of Foca.
+- Without zone affinity, ordinary Fleet probes each root within 64 assignments.
+  [Concurrent reads](../../crates/cellule/discovery/bindings/group.rs) group before I/O by generation, domain and phase.
+  Selection stays per import. Confirmation matches the signed row and caller.
+  Each connection checks its own challenge and deadlines.
 
 1. Capture the local invalidation epoch. Read current authority and record
    the proof's revision, validity and binding. Reject an obsolete grant

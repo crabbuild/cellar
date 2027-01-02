@@ -20,6 +20,7 @@ pub(super) struct Process {
     address: String,
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct Deadline {
     wall: u64,
     mono: u64,
@@ -158,7 +159,7 @@ pub(super) struct Row {
 }
 
 impl Endpoint {
-    fn unexpired(&self) -> bool {
+    pub(super) fn unexpired(&self) -> bool {
         self.expires_ms
             .is_none_or(|deadline| ownership_store::now_ms() < deadline)
     }
@@ -254,7 +255,7 @@ impl Partition {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
 enum Page {
     Leaf(Vec<Row>),
@@ -447,7 +448,34 @@ pub(super) fn root_order(turn: usize, empty: usize) -> [usize; SHARDS] {
     order
 }
 
+// A separate queue per import keeps grants, scopes and TLS policy isolated.
+// Every waiter still applies its own scan budget, rotation and router.
+#[derive(Default)]
+pub(super) struct Selection {
+    pages: group::Reads<Partition, Page>,
+    leases: group::Reads<Process, Deadline>,
+}
+
 impl Import {
+    pub(super) async fn before_dial(
+        &self,
+        bucket: &Bucket,
+        process: &Process,
+        busy: bool,
+    ) -> Result<Deadline> {
+        let bucket = bucket.clone();
+        let target = process.clone();
+        let lease = self
+            .selection
+            .leases
+            .observe(process.clone(), busy, async move {
+                target.verify(&bucket).await
+            })
+            .await?;
+        lease.check()?;
+        Ok(lease)
+    }
+
     // Explore siblings after scale-in removes the preferred leaf. A
     // deadline, page budget and separate dial budget limit negative lookups.
     pub(super) async fn page(
@@ -463,7 +491,18 @@ impl Import {
                 return Ok(vec![]);
             }
             *budget -= 1;
-            let mut rows = match read(bucket, self.scope, part).await?.0 {
+            let source = bucket.clone();
+            let scope = self.scope;
+            // Empty roots and deep split paths can require many page
+            // reads. Give siblings one scheduling turn, no timer per page.
+            let page = self
+                .selection
+                .pages
+                .observe(part, false, async move {
+                    Ok(read(&source, scope, part).await?.0)
+                })
+                .await?;
+            let mut rows = match page {
                 Page::Branch { .. } => {
                     let right = (turn >> part.depth) & 1 != 0;
                     stack.push(part.child(!right));
