@@ -324,6 +324,7 @@ async fn workload_policy_renews_rejoins_and_fences_stale_clients() -> Result<()>
             };
             let orders = Box::pin(
                 build(consumer, "orders")
+                    .routing(ServiceRouting::default().prefer_zone(["inventory".to_owned()]))
                     .requires::<InventoryService>("inventory")
                     .start(InventoryRegistration::service(hosts.handler("orders"))?),
             )
@@ -357,6 +358,25 @@ async fn workload_policy_renews_rejoins_and_fences_stale_clients() -> Result<()>
                 .partition(1, 3)
                 .is_err());
             ensure!(client.reserve(order("first")).await?.instance == "inventory");
+            let monitor = cellule::fleet::management::FleetClient::new(bucket.clone(), false);
+            ensure!(monitor.report_services("../orders", &orders).await.is_err());
+            monitor.report_services("orders", &orders).await?;
+            monitor.report_services("inventory", &inventory).await?;
+            let mut request = cellule::fleet::management::PageRequest {
+                limit: Some(1),
+                ..Default::default()
+            };
+            let first = monitor.service_topology(request.clone()).await?;
+            ensure!(first.items.len() == 1 && first.next_cursor.is_some());
+            request.cursor = first.next_cursor;
+            let second = monitor.service_topology(request).await?;
+            ensure!(second.next_cursor.is_none() && second.items.len() == 1);
+            let report = serde_json::to_value(&second.items[0])?;
+            ensure!(
+                report["reporter"] == "orders"
+                    && report["observation"]["dependencies"]["inventory"]["verified"] == 1
+            );
+            ensure!(!report.to_string().contains("localhost"));
             inventory.set_ready(false)?;
             ensure!(client.reserve(order("not-ready")).await.is_err());
             inventory.set_ready(true)?;

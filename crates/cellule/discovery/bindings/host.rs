@@ -63,6 +63,11 @@ impl Host {
             imports.insert(
                 target.clone(),
                 Import {
+                    router: config
+                        .routers
+                        .get(&target)
+                        .cloned()
+                        .unwrap_or_else(|| crate::discovery::routing::Router::new(&config.routing)),
                     scope: scope(&target),
                     providers,
                     calls: Arc::new(Semaphore::new(outbound)),

@@ -133,6 +133,7 @@ impl Control {
 }
 
 struct Supervisor {
+    routers: BTreeMap<String, Router>,
     platform: Platform,
     identity: WorkloadIdentity,
     required: BTreeMap<String, Required>,
@@ -179,6 +180,7 @@ impl Supervisor {
             .context("workload domain closed")?;
         let deadline = asyncrt::mono_ms().saturating_add(ttl);
         let mut config = FleetServiceBindings::new(grant.credentials);
+        config.routers.clone_from(&self.routers);
         config.advertise = Some(self.ip);
         config.drain = self.drain;
         config.limit = self.limit;
@@ -337,7 +339,7 @@ pub(super) async fn start(
     let identity = WorkloadIdentity {
         node: info.node.clone(),
         lease_generation: info.lease_generation.clone(),
-        namespace: builder.namespace,
+        namespace: builder.namespace.clone(),
         service: builder.service,
         capability,
         dependencies: required
@@ -354,10 +356,12 @@ pub(super) async fn start(
     let limit = usize::from(builder.concurrency.get());
     let route = LeaseRoute::default();
     let (lifetime, owner) = watch::channel(None);
+    let mut routers = BTreeMap::new();
     let dependencies = required
         .iter()
         .map(|(label, r)| {
             let target = format!("protobuf/{}", hex::encode(r.name.capability_digest()));
+            routers.insert(target.clone(), Router::new(&builder.routing));
             (
                 label.clone(),
                 Dependency {
@@ -377,11 +381,12 @@ pub(super) async fn start(
     let (stop, stopped) = watch::channel(false);
     let (control, commands) = mpsc::channel(32);
     let mut supervisor = Box::new(Supervisor {
+        routers,
         platform: *platform,
         identity,
         required,
         routes,
-        route,
+        route: route.clone(),
         bind,
         ip,
         drain: builder.drain,
@@ -409,6 +414,9 @@ pub(super) async fn start(
         result.and(stopped)
     })?;
     Ok(Cellule {
+        namespace: builder.namespace,
+        labels: builder.labels,
+        lease: Some(route),
         directory,
         group: None,
         ready,

@@ -13,7 +13,7 @@ const BYTES: usize = 64 * 1024;
 
 #[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
 pub(super) struct Process {
-    node: String,
+    pub(super) node: String,
     generation: String,
     lineage: String,
     profile: Option<String>,
@@ -189,6 +189,14 @@ impl Endpoint {
 }
 
 impl Row {
+    pub(super) fn routing_key(&self) -> Pin {
+        Sha256::new()
+            .chain_update(self.endpoint.process.node.as_bytes())
+            .chain_update(self.nonce)
+            .finalize()
+            .into()
+    }
+
     pub(super) fn authenticate(&self) -> Result<()> {
         self.endpoint.process.authenticate(
             &("publish", &self.endpoint, self.nonce),

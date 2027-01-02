@@ -3,6 +3,7 @@
 //! Provisioned names bind the application's namespace and protocol to
 //! the capability granted by the catalog. Candidate lists are advisory.
 use super::*;
+use crate::discovery::routing::{Refusal, Router, ServiceRouting};
 use crate::raft::fleet_catalog::{FleetCatalogError, ServiceSelection};
 use cellule_logic::consensus::{NodeId, ProposalId};
 use std::{collections::BTreeMap, num::NonZeroU16};
@@ -127,10 +128,18 @@ impl FleetServiceWatch {
     }
 }
 
+fn route_key(id: NodeId, boot: ProposalId) -> [u8; 32] {
+    let mut key = [0; 32];
+    key[..16].copy_from_slice(&id.bytes());
+    key[16..].copy_from_slice(&boot.bytes());
+    key
+}
+
 /// One authorized named dependency. Clones share the assignment budget
 /// and candidate cursor. No gossip traffic is required for resolution.
 #[derive(Clone)]
 pub struct FleetNamedService {
+    pub(crate) router: Router,
     catalog: FleetCatalog,
     name: FleetServiceName,
     tls: FleetServiceCredentials,
@@ -149,6 +158,7 @@ impl FleetNamedService {
         max_dials: NonZeroU16,
     ) -> Self {
         Self {
+            router: Default::default(),
             catalog: catalog.owned_client(catalog.service_domain()),
             name,
             tls,
@@ -156,6 +166,12 @@ impl FleetNamedService {
             readers: Default::default(),
             slots: Arc::new(Semaphore::new(usize::from(max_dials.get()))),
         }
+    }
+
+    /// Configure this dependency before cloning it for concurrent callers.
+    pub fn with_routing(mut self, policy: ServiceRouting) -> Self {
+        self.router = Router::new(&policy);
+        self
     }
 
     pub fn watch(&self) -> FleetServiceWatch {
@@ -204,18 +220,22 @@ impl FleetNamedService {
     /// Try up to eight distinct candidates within the original deadline.
     /// Only a missing or explicitly unready target permits another attempt.
     pub async fn connect(&self, timeout: Duration) -> Result<FleetServiceConnection, Error> {
-        self.connect_observed(timeout, None).await
+        self.connect_observed(timeout, None, &[]).await
     }
 
     pub(crate) async fn connect_observed(
         &self,
         timeout: Duration,
         observer: Option<&crate::raft::discovery::FleetServiceBoot>,
+        excluded: &[(NodeId, ProposalId)],
     ) -> Result<FleetServiceConnection, Error> {
         if timeout < Duration::from_millis(1) || timeout > LIMIT {
             return Err(Error::Invalid);
         }
-        let _permit = self.slots.try_acquire().map_err(|_| Error::Overloaded)?;
+        let _permit = self.slots.try_acquire().map_err(|_| {
+            self.router.reject();
+            Error::Overloaded
+        })?;
         let domain = self.catalog.service_domain();
         domain
             .run(async {
@@ -233,12 +253,27 @@ impl FleetNamedService {
                     if candidates.is_empty() {
                         return Err(Error::NotFound);
                     }
-                    // Preserve fair first choices across partitions. Only rank
-                    // the remaining catalog candidates for a pre-dispatch retry.
+                    // Keep rotating order for ties. A grouped service can be
+                    // drained on the preferred boot but live on a remote one.
                     if let Some(boot) = observer {
                         boot.monitor.prefer_observed(&mut candidates[1..]);
                     }
+                    candidates.retain(|pair| !excluded.contains(pair));
+                    candidates.sort_by_cached_key(|&(id, boot)| {
+                        self.router
+                            .rank(&hex::encode(id.bytes()), route_key(id, boot))
+                    });
+                    let mut busy = false;
                     for (id, boot) in candidates {
+                        let mut permit =
+                            match self.router.admit(route_key(id, boot), asyncrt::mono_ms()) {
+                                Ok(permit) => permit,
+                                Err(Refusal::Busy) => {
+                                    busy = true;
+                                    continue;
+                                }
+                                Err(Refusal::Open) => continue,
+                            };
                         let remaining = end.saturating_sub(asyncrt::mono_ms());
                         if remaining == 0 {
                             return Err(Error::Deadline);
@@ -265,11 +300,26 @@ impl FleetNamedService {
                         )
                         .await
                         {
-                            Err(Error::NotFound | Error::NotReady) => continue,
-                            result => return result,
+                            Ok(mut connection) => {
+                                permit.verified();
+                                connection.assignment = Some(permit);
+                                return Ok(connection);
+                            }
+                            Err(Error::NotFound | Error::NotReady) => {
+                                permit.failed(asyncrt::mono_ms())
+                            }
+                            Err(error @ (Error::Transport(_) | Error::Deadline)) => {
+                                permit.failed(asyncrt::mono_ms());
+                                return Err(error);
+                            }
+                            Err(error) => return Err(error),
                         }
                     }
-                    Err(Error::NotReady)
+                    Err(if busy {
+                        Error::Overloaded
+                    } else {
+                        Error::NotReady
+                    })
                 })
                 .await
                 .map_err(|_| Error::Deadline)?
