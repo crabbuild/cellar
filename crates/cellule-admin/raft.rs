@@ -258,6 +258,9 @@ pub(crate) async fn discovery_metrics(
     metric("missing_requests_total", "counter", page.missing_requests);
     metric("missing_failures_total", "counter", page.missing_failures);
     metric("missing_deferred_total", "counter", page.missing_deferred);
+    if let Some(count) = page.missing_growth_deferred {
+        metric("missing_growth_deferred_total", "counter", count);
+    }
     metric("backoff", "gauge", u64::from(page.backoff_reason.is_some()));
     Ok((
         [(

@@ -65,10 +65,10 @@ rumor. Unknown or newer generations still require catalog verification.
 - Above 64 owners, sample observed peers from a random offset until convergence or 60 seconds after renewal. Wait 400–650 ms, or 750–1,000 ms after slow successes.
 - Managed owners sample up to 24 local identities on suspension. Above 64 participants, accept traffic immediately on resume. After 500–750 ms prefer up to three sampled peers with newer signed generations for the same boot. Use the verified roster for every dial.
 - After failing to reach a missing peer, connected owners wait 12–15 seconds, then 24–30 seconds on repeated failures. Success resets the delay. Retry on the next eligible turn without skipping a seed. Cold joins, connected samples, SWIM probes and targeted lookups remain independent.
-- While 10% or 64 peers remain missing, allow up to 30 extra seconds if observed membership grew by at least three since failure and reached a new high within five seconds. Catalog changes alone cannot defer a dial.
+- With at least 10% or 64 peers missing, whichever is smaller, defer up to 30 seconds beyond the retry deadline if observed membership grew by three since failure and reached a new high within five seconds. Catalog updates alone cannot defer a dial.
+- On managed resume, a connected owner at a new high uses a ten-second growth window. The first direct attempt can also wait up to 30 seconds from its first eligible turn after three peers appear. A successful direct attempt, loss of all peers or convergence ends this policy.
 
-Pause generation writes during a pinned terminal proof or loss of authority.
-Keep targeted routing. Never reset down timers or reuse a retired identity.
+Pause generation writes during a pinned terminal proof or loss of authority. Keep targeted routing. Never reset down timers or reuse a retired identity.
 
 - Resume retries up to four conflicts faster only with a fresh, newer head, unchanged boot and binding, and no disruption. Reconcile changed generations through the journal.
 - Stagger [resumes](gossip-discovery.md#rollout-and-failure-behavior). Check the listener address and rotate denied or expired leaves while suspended.
@@ -221,8 +221,7 @@ before adopting another transport. Keep targeted-only mode during investigation.
 
 ## Operator response
 
-Scrape `/api/v1/fleets/{fleet}/raft/discovery/metrics` on each observer with
-a `MetadataRead` grant. Use job `cellule-raft-discovery`, a 15-second interval and labels `fleet` and `zone`.
+Scrape `/api/v1/fleets/{fleet}/raft/discovery/metrics` on each observer with a `MetadataRead` grant. Use job `cellule-raft-discovery`, a 15-second interval and labels `fleet` and `zone`.
 Pin each target to one observer. Add a `cluster` label wherever fleets can share a name.
 Use [discovery set-mode](../../23-cli-reference.md#manage-a-raft-fleet) to suspend even with stale trust. Resume requires `disruption_held=false`, fresh trust and a new signed generation.
 
@@ -231,6 +230,7 @@ Use [discovery set-mode](../../23-cli-reference.md#manage-a-raft-fleet) to suspe
 - Compare `fleet:cellule_raft_discovery_retry_targets:count` with the expected observer inventory. Removed targets disappear from that count. An empty `fleet` label excludes the target.
 - The five-minute rates require `fleet:cellule_raft_discovery_retry_coverage:ratio` of 1. Every current target must be up with all five counters and enough samples. Missing rates mean unknown traffic. Check trust and quorum independently.
 - Compare `fleet:cellule_raft_discovery_outbound_failures:rate5m` with `fleet:cellule_raft_discovery_missing_failures:rate5m` during staggered recovery. The latter is a subset. Under the same prefix, `missing_requests:rate5m` counts admitted dials per second and `missing_deferred:rate5m` counts turns that opened no connection.
+- `missing_growth_deferred:rate5m` counts the subset deferred while membership grew. The remainder waited for retry backoff. During upgrades this split appears only when every current observer reports the extra counter. An absent split means the cause is unknown.
 - `CelluleDiscoveryCoverageGap` warns after three minutes of incomplete coverage despite accepted inbound traffic within 30 seconds. Compare generations and verify endpoints directly.
 - `targeted_only` suppresses coverage and exchange warnings. Stale trust and denied leaves still alert. Test with `promtool test rules tools/multi-raft/discovery.rules.test.yml`.
 

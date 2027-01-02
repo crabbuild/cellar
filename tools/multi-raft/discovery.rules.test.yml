@@ -318,6 +318,10 @@ tests:
         values: '0+30x13'
       - series: 'cellule_raft_discovery_missing_deferred_total{job="cellule-raft-discovery",cluster="east",fleet="a",instance="one",zone="1"}'
         values: '0+60x13'
+      # Observer two has no growth count. Preserve the other rates until
+      # it leaves the target inventory and this subset becomes complete.
+      - series: 'cellule_raft_discovery_missing_growth_deferred_total{job="cellule-raft-discovery",cluster="east",fleet="a",instance="one",zone="1"}'
+        values: '0+30x13'
       - series: 'up{job="cellule-raft-discovery",cluster="east",fleet="a",instance="two",zone="2"}'
         values: '1x10 0 1 stale'
       - series: 'cellule_raft_discovery_outbound_errors_total{job="cellule-raft-discovery",cluster="east",fleet="a",instance="two",zone="2"}'
@@ -376,6 +380,7 @@ tests:
           - {labels: 'fleet:cellule_raft_discovery_missing_requests:rate5m{cluster="east",fleet="a"}', value: 3}
           - {labels: 'fleet:cellule_raft_discovery_missing_failures:rate5m{cluster="east",fleet="a"}', value: 1}
           - {labels: 'fleet:cellule_raft_discovery_missing_deferred:rate5m{cluster="east",fleet="a"}', value: 2}
+          - {labels: 'fleet:cellule_raft_discovery_missing_growth_deferred:rate5m{cluster="east",fleet="a"}', value: 1}
   # A quiet observer with the standard scrape interval should publish
   # zero rates. A newly available counter needs a second sample first.
   - interval: 15s
@@ -392,6 +397,8 @@ tests:
         values: '0x20'
       - series: 'cellule_raft_discovery_missing_deferred_total{job="cellule-raft-discovery",fleet="quiet",instance="one"}'
         values: '_x19 0 0'
+      - series: 'cellule_raft_discovery_missing_growth_deferred_total{job="cellule-raft-discovery",fleet="quiet",instance="one"}'
+        values: '_x19 0 0 stale'
     promql_expr_test:
       - expr: '{__name__=~"fleet:cellule_raft_discovery_.*:rate5m"}'
         eval_time: 4m45s
@@ -403,3 +410,7 @@ tests:
           - {labels: 'fleet:cellule_raft_discovery_missing_requests:rate5m{fleet="quiet"}', value: 0}
           - {labels: 'fleet:cellule_raft_discovery_missing_failures:rate5m{fleet="quiet"}', value: 0}
           - {labels: 'fleet:cellule_raft_discovery_missing_deferred:rate5m{fleet="quiet"}', value: 0}
+          - {labels: 'fleet:cellule_raft_discovery_missing_growth_deferred:rate5m{fleet="quiet"}', value: 0}
+      - expr: fleet:cellule_raft_discovery_missing_growth_deferred:rate5m
+        eval_time: 5m15s
+        exp_samples: []

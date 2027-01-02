@@ -132,6 +132,21 @@ groups:
             rate(cellule_raft_discovery_missing_deferred_total[5m])
             and up{job="cellule-raft-discovery",fleet!=""}
           ) and (fleet:cellule_raft_discovery_retry_coverage:ratio == 1)
+      # During upgrades keep the existing rates available. Report the
+      # growth subset only when every current observer supplies it.
+      - record: fleet:cellule_raft_discovery_missing_growth_deferred:rate5m
+        expr: |
+          sum by (cluster, fleet) (
+            rate(cellule_raft_discovery_missing_growth_deferred_total[5m])
+            and up{job="cellule-raft-discovery",fleet!=""}
+          ) and (fleet:cellule_raft_discovery_retry_coverage:ratio == 1)
+          unless on (cluster, fleet) (
+            up{job="cellule-raft-discovery",fleet!=""}
+            unless (
+              cellule_raft_discovery_missing_growth_deferred_total
+              and rate(cellule_raft_discovery_missing_growth_deferred_total[5m])
+            )
+          )
   - name: cellule-raft-status
     interval: 15s
     rules:

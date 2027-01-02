@@ -66,29 +66,55 @@ pub(super) struct MissingRetry {
     at_failure: usize,
     peak: usize,
     growing_until: u64,
+    growth_limit: Option<u64>,
+    resuming: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Round {
     Ordinary,
     Missing,
-    Defer,
+    Backoff,
+    Growing,
 }
 
 impl MissingRetry {
+    pub(super) fn new(resuming: bool) -> Self {
+        Self {
+            resuming,
+            ..Self::default()
+        }
+    }
+
     pub(super) fn round(&mut self, now: u64, total: usize, connected: usize) -> Round {
+        // Initial cold attempts must visit every rank even on resume.
+        // Losing an established view ends the special resume policy.
+        if total > 64 && connected == 0 && self.peak == 0 && self.retry_at == 0 {
+            return Round::Ordinary;
+        }
         if total <= 64 || connected == 0 || connected + 1 >= total {
             self.reset();
-            Round::Ordinary
-        } else if now < self.retry_at
-            || (now < self.growing_until
-                && connected >= self.at_failure + 3
-                && total - connected > total.div_ceil(10).min(64))
-        {
-            Round::Defer
-        } else {
-            Round::Missing
+            return Round::Ordinary;
         }
+        if now < self.retry_at {
+            return Round::Backoff;
+        }
+        if now < self.growing_until
+            && connected >= self.at_failure + 3
+            && total - connected > total.div_ceil(10).min(64)
+            && (!self.resuming || connected == self.peak)
+        {
+            // A returning owner can see a wave before the first failed
+            // dial. Start its one grace period on the first eligible turn.
+            // Further joins cannot move this deadline.
+            let limit = self
+                .growth_limit
+                .get_or_insert_with(|| now.saturating_add(30_000));
+            if now < *limit {
+                return Round::Growing;
+            }
+        }
+        Round::Missing
     }
 
     pub(super) fn failed(&mut self, now: u64, connected: usize, rng: &mut impl Rng) {
@@ -98,6 +124,7 @@ impl MissingRetry {
             rng.gen_range(24_000..=30_000)
         };
         self.retry_at = now.saturating_add(delay);
+        self.growth_limit = Some(self.retry_at.saturating_add(30_000));
         self.at_failure = connected;
         self.peak = connected;
         self.growing_until = 0;
@@ -107,11 +134,11 @@ impl MissingRetry {
     /// helps. Only new highs in observed membership can defer an attempt.
     /// Neither churn at the same size nor catalog updates buy extra time.
     pub(super) fn joined(&mut self, now: u64, connected: usize) {
-        if self.retry_at != 0 && connected > self.peak {
+        if (self.resuming || self.retry_at != 0) && connected > self.peak {
             self.peak = connected;
-            self.growing_until = now
-                .saturating_add(5000)
-                .min(self.retry_at.saturating_add(30_000));
+            // A staged rollout visits several partitions between local
+            // joins. Allow a second five-second interval only on resume.
+            self.growing_until = now.saturating_add(if self.resuming { 10_000 } else { 5000 });
         }
     }
 

@@ -252,6 +252,9 @@ async fn execute(options: &options::Options) -> Result<Value> {
                 || page.missing_requests > page.feed_requests - page.renewal_samples
                 || page.missing_failures > page.missing_requests
                 || page.missing_failures > page.failed_connections
+                || page
+                    .missing_growth_deferred
+                    .is_some_and(|count| count > page.missing_deferred)
             {
                 return Err(unavailable());
             }

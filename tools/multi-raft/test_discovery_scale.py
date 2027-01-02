@@ -536,6 +536,10 @@ class DiscoveryScaleTests(unittest.TestCase):
                       scale.INVENTORY)
         self.assertIn("raft::discovery::quorum_tests::live_owners_rotate_repair_and_remove",
                       scale.SCALE)
+        self.assertIn("raft::discovery::tests::staged_resume_yields_to_progress_but_cannot_starve_a_missing_peer",
+                      scale.LIBRARY)
+        self.assertIn("raft::discovery::tests::resumed_partitions_save_dials_only_while_distinct_peers_return",
+                      scale.LIBRARY)
         self.assertIn("raft::discovery::quorum_tests::named_service_calls_rotate_through_repair_and_withdrawal",
                       scale.SCALE)
         self.assertIn("raft::discovery::service_owner_tests::watch_tests::watch_resynchronizes_after_overflow_while_selection_continues",

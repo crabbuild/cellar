@@ -931,6 +931,7 @@ pub async fn discovery(
             .await?
             .success()?;
         ensure!(status["generation"] == 2 && status["fresh"] == true);
+        ensure!(status["missing_growth_deferred"] == 0);
         ensure!(status["partition"] == 0 && status["partitions"] == 1);
         ensure!(status["remote_participants"] == 0 && status["eligible_peers"] == 3);
         ensure!(status["mode"] == "active" && status["suppressed_refreshes"] == 0);
@@ -966,6 +967,7 @@ pub async fn discovery(
             "missing_requests_total 0",
             "missing_failures_total 0",
             "missing_deferred_total 0",
+            "missing_growth_deferred_total 0",
             "recent_exchange 1",
         ] {
             ensure!(metrics

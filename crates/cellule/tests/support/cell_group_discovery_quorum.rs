@@ -1131,23 +1131,32 @@ async fn exercise(
     if fallback {
         ensure!(baseline.len() == monitors.len());
         let (mut admitted, mut failed, mut deferred, mut outbound) = (0, 0, 0, 0);
-        for (monitor, ((requests, failures, skipped), prior)) in monitors.iter().zip(baseline) {
-            let (sent, errors, paused) = monitor.missing_counts();
+        let mut growth = 0;
+        for (monitor, ((requests, failures, skipped, growing), prior)) in
+            monitors.iter().zip(baseline)
+        {
+            let (sent, errors, paused, progress) = monitor.missing_counts();
             let transport = monitor.failures();
             let attempts = sent - requests;
             let misses = errors - failures;
             let failed_dials = (transport.outbound_errors - prior.outbound_errors)
                 + (transport.outbound_timeouts - prior.outbound_timeouts);
             ensure!(misses <= attempts && misses <= failed_dials);
+            ensure!(progress - growing <= paused - skipped);
+            growth += progress - growing;
             admitted += attempts;
             failed += misses;
             deferred += paused - skipped;
             outbound += failed_dials;
         }
         eprintln!("resume only: {outbound} outbound failures, missing peers: {admitted} admitted, {failed} failed, {deferred} deferred");
+        eprintln!(
+            "resume deferrals: {growth} during growth, {} during backoff",
+            deferred - growth
+        );
         if total == 1000 {
             ensure!(
-                failed > 0 && deferred > 0,
+                failed > 0 && growth > 0 && deferred > growth,
                 "staged rejoin did not exercise retry pacing"
             );
         } else {

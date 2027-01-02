@@ -507,7 +507,7 @@ impl Service {
         let mut writing = FuturesUnordered::new();
         let mut receipts = Dials::default();
         let mut catch_up = 0u8;
-        let mut retry = MissingRetry::default();
+        let mut retry = MissingRetry::new(large && resume_seeds.is_some());
         let mut tokens = 128 * 1024u64;
         let mut last = asyncrt::mono_ms();
         let mut schedule = asyncrt::rng("raft-discovery-seeds");
@@ -687,10 +687,10 @@ impl Service {
                         .collect()
                 } else {
                     round = retry.round(now, destinations.len(), connected.len());
-                    if round == Round::Defer {
+                    if matches!(round, Round::Backoff | Round::Growing) {
                         // Keep the next missing rank. Never redirect a
                         // skipped request to a connected listener.
-                        self.monitor.missing_deferred();
+                        self.monitor.missing_deferred(round == Round::Growing);
                         Vec::new()
                     } else {
                         seeds.targets(&roster.read(), &mut seed)
@@ -748,7 +748,12 @@ impl Service {
                     }
                     OwnedNotification::MemberUp(peer) | OwnedNotification::Rename(_, peer) => {
                         seeds.observe(&roster.read(), peer, true);
-                        retry.joined(now, seeds.connected().len());
+                        let connected = seeds.connected().len();
+                        if connected + 1 >= destinations.len() {
+                            retry.reset();
+                        } else {
+                            retry.joined(now, connected);
+                        }
                         self.monitor.up(peer);
                         // Managed directory hints only schedule work for managed
                         // hosts. A service listener exposes its own bounded queue.

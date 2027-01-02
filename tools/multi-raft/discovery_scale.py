@@ -156,6 +156,8 @@ LIBRARY = (
     "raft::discovery::tests::staggered_start_preserves_direct_partition_healing",
     "raft::discovery::tests::partition_rejoin_limits_silent_dials_and_preserves_direct_attempts",
     "raft::discovery::tests::missing_peer_retries_bound_failed_rounds_without_starving_healing",
+    "raft::discovery::tests::staged_resume_yields_to_progress_but_cannot_starve_a_missing_peer",
+    "raft::discovery::tests::resumed_partitions_save_dials_only_while_distinct_peers_return",
     "raft::discovery::tests::retained_generations_trigger_bounded_owner_replacement",
     "raft::discovery::tests::transport_counters_distinguish_local_deadlines_from_remote_failures",
     "raft::discovery::tests::inbound_evidence_requires_the_observed_session_and_an_accepted_request",

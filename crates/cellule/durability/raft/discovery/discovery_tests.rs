@@ -857,8 +857,9 @@ async fn live_roster(full: bool) -> anyhow::Result<()> {
     assert_eq!((page.feed_requests, page.feed_replies), (2, 1));
     probe.feed_request(observation::Feed::Missing);
     probe.failed(observation::Direction::OutboundMissing, false);
-    probe.missing_deferred();
+    probe.missing_deferred(false);
     let page = probe.page(None, 1)?.unwrap();
+    assert_eq!(page.missing_growth_deferred, Some(0));
     assert_eq!(
         (
             page.missing_requests,
@@ -868,6 +869,19 @@ async fn live_roster(full: bool) -> anyhow::Result<()> {
         (1, 1, 1)
     );
     assert_eq!((page.feed_requests, page.renewal_samples), (3, 1));
+    probe.missing_deferred(true);
+    let next = probe.page(None, 1)?.unwrap();
+    assert_eq!(
+        (next.missing_deferred, next.missing_growth_deferred),
+        (2, Some(1))
+    );
+    let mut earlier = serde_json::to_value(&next)?;
+    earlier
+        .as_object_mut()
+        .unwrap()
+        .remove("missing_growth_deferred");
+    let earlier: RaftDiscoveryPage = serde_json::from_value(earlier)?;
+    assert_eq!(earlier.missing_growth_deferred, None);
     assert_eq!(
         (
             page.failed_connections,
@@ -1193,7 +1207,7 @@ fn missing_peer_retries_bound_failed_rounds_without_starving_healing() {
     retry.joined(14_000, 502);
     assert_eq!(retry.round(15_000, 1000, 502), Round::Missing);
     retry.joined(15_000, 503);
-    assert_eq!(retry.round(15_001, 1000, 503), Round::Defer);
+    assert_eq!(retry.round(15_001, 1000, 503), Round::Growing);
     assert_eq!(retry.round(15_001, 1000, 502), Round::Missing);
     assert_eq!(retry.round(15_001, 1000, 990), Round::Missing);
     retry.joined(19_999, 503);
@@ -1210,10 +1224,10 @@ fn missing_peer_retries_bound_failed_rounds_without_starving_healing() {
         assert_eq!(retry.round(0, 1000, 700), Round::Missing);
         retry.failed(1, 700, &mut rng);
         // A changed missing population must not let everyone try again.
-        assert_eq!(retry.round(12_000, 999, 700), Round::Defer);
+        assert_eq!(retry.round(12_000, 999, 700), Round::Backoff);
         assert_eq!(retry.round(15_001, 999, 700), Round::Missing);
         retry.failed(15_002, 700, &mut rng);
-        assert_eq!(retry.round(39_001, 999, 997), Round::Defer);
+        assert_eq!(retry.round(39_001, 999, 997), Round::Backoff);
         assert_eq!(retry.round(45_002, 999, 997), Round::Missing);
         retry.failed(45_003, 997, &mut rng);
         assert_eq!(retry.round(45_004, total, active), Round::Ordinary);
@@ -1242,6 +1256,98 @@ fn missing_peer_retries_bound_failed_rounds_without_starving_healing() {
         assert_eq!(retry.round(180_000, total, total / 2), Round::Missing);
         retry.failed(180_000, total / 2, &mut rng);
         assert_eq!(retry.round(195_000, total, total / 2), Round::Missing);
+    }
+}
+
+#[test]
+fn staged_resume_yields_to_progress_but_cannot_starve_a_missing_peer() {
+    use seeds::{MissingRetry, Round};
+    let mut rng = StdRng::seed_from_u64(123);
+    let mut retry = MissingRetry::new(true);
+    // A cold owner still runs its complete ordinary seed walk.
+    assert_eq!(retry.round(1, 143, 0), Round::Ordinary);
+    retry.joined(2, 2);
+    assert_eq!(retry.round(3, 143, 2), Round::Missing);
+    retry.joined(4, 3);
+    assert_eq!(retry.round(5, 143, 3), Round::Growing);
+    // Falling below the high water mark, nearing convergence or ten
+    // seconds with no new high makes the same turn eligible immediately.
+    retry.joined(1000, 6);
+    assert_eq!(retry.round(1001, 143, 5), Round::Missing);
+    let mut tail = MissingRetry::new(true);
+    tail.joined(1000, 61);
+    assert_eq!(tail.round(1002, 65, 61), Round::Missing);
+    retry.joined(10_900, 6);
+    assert_eq!(retry.round(10_999, 143, 6), Round::Growing);
+    assert_eq!(retry.round(11_000, 143, 6), Round::Missing);
+    retry.joined(29_999, 7);
+    assert_eq!(retry.round(30_004, 143, 7), Round::Growing);
+    assert_eq!(retry.round(30_005, 143, 7), Round::Missing);
+
+    // A real failure charges ordinary backoff. Subsequent growth can
+    // delay a probe by at most 30s beyond that original retry deadline.
+    retry.failed(30_005, 7, &mut rng);
+    retry.joined(44_000, 10);
+    assert_eq!(retry.round(45_005, 143, 10), Round::Growing);
+    retry.joined(75_004, 11);
+    assert_eq!(retry.round(75_005, 143, 11), Round::Missing);
+    retry.failed(75_005, 11, &mut rng);
+    retry.joined(130_000, 18);
+    assert_eq!(retry.round(135_005, 143, 18), Round::Missing);
+    for boundary in [(64, 2), (143, 0), (143, 142)] {
+        let mut resumed = MissingRetry::new(true);
+        resumed.joined(1, 3);
+        assert_eq!(resumed.round(2, boundary.0, boundary.1), Round::Ordinary);
+        resumed.joined(3, 4);
+        assert_eq!(resumed.round(4, 143, 4), Round::Missing);
+    }
+    retry.reset();
+    retry.joined(135_006, 21);
+    assert_eq!(retry.round(135_007, 143, 21), Round::Missing);
+}
+
+#[test]
+fn resumed_partitions_save_dials_only_while_distinct_peers_return() {
+    use seeds::{MissingRetry, Round};
+    // Replay an identical three-second announcement clock. One partition
+    // sees a returning listener every four seconds. Then growth stops.
+    for total in [143, 256, 512, 1000] {
+        let run = |resuming, growing| {
+            let mut rng = StdRng::seed_from_u64(74);
+            let mut retry = MissingRetry::new(resuming);
+            let mut turn = 0;
+            let mut attempts = Vec::new();
+            for now in (0..=360_000).step_by(1000) {
+                let connected = 1 + if growing {
+                    now.min(180_000) as usize / 4000
+                } else {
+                    0
+                };
+                retry.joined(now, connected);
+                if now % 3000 == 0
+                    && !service::sample_connected(total, connected, &mut turn)
+                    && retry.round(now, total, connected) == Round::Missing
+                {
+                    attempts.push(now);
+                    retry.failed(now, connected, &mut rng);
+                }
+            }
+            attempts
+        };
+        assert_eq!(run(true, false), run(false, false));
+        let normal = run(false, true);
+        let resumed = run(true, true);
+        let during_growth = |calls: &[u64]| calls.iter().filter(|&&now| now < 180_000).count();
+        assert!(during_growth(&resumed) < during_growth(&normal));
+        assert!(resumed[0] <= 9000 + 30_000 + 12_000);
+        assert!(resumed.windows(2).all(|w| w[1] - w[0] <= 60_000 + 12_000));
+        let stable: Vec<_> = resumed
+            .iter()
+            .copied()
+            .filter(|&now| now > 210_000)
+            .collect();
+        assert!(stable.len() >= 4);
+        assert!(stable.windows(2).all(|w| w[1] - w[0] <= 30_000 + 12_000));
     }
 }
 

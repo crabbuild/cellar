@@ -86,6 +86,10 @@ pub struct RaftDiscoveryPage {
     pub missing_failures: u64,
     /// Missing-peer rounds skipped before selecting a destination or opening a socket.
     pub missing_deferred: u64,
+    /// Subset of deferred turns due to observed growth after any retry
+    /// deadline. Absent when the responding observer lacks this counter.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub missing_growth_deferred: Option<u64>,
     /// Matched, authenticated Feed replies accepted by Foca on the original dial.
     pub feed_replies: u64,
     /// Current local traffic backoff. No peer or credential identifiers.
@@ -199,6 +203,7 @@ struct State {
     missing_requests: u64,
     missing_failures: u64,
     missing_deferred: u64,
+    missing_growth_deferred: u64,
     feed_replies: u64,
     #[cfg(test)]
     probe_replies: u64,
@@ -660,9 +665,14 @@ impl Monitor {
     }
 
     #[cfg(test)]
-    pub(super) fn missing_counts(&self) -> (u64, u64, u64) {
+    pub(super) fn missing_counts(&self) -> (u64, u64, u64, u64) {
         let s = self.0.lock();
-        (s.missing_requests, s.missing_failures, s.missing_deferred)
+        (
+            s.missing_requests,
+            s.missing_failures,
+            s.missing_deferred,
+            s.missing_growth_deferred,
+        )
     }
 
     pub(super) fn dropped(&self) {
@@ -680,9 +690,12 @@ impl Monitor {
         }
     }
 
-    pub(super) fn missing_deferred(&self) {
+    pub(super) fn missing_deferred(&self, growing: bool) {
         let mut s = self.0.lock();
         s.missing_deferred = s.missing_deferred.saturating_add(1);
+        if growing {
+            s.missing_growth_deferred = s.missing_growth_deferred.saturating_add(1);
+        }
     }
 
     pub(super) fn accepted_reply(&self, message: &foca::Message<Peer>) {
@@ -787,6 +800,7 @@ impl Monitor {
             missing_requests: s.missing_requests,
             missing_failures: s.missing_failures,
             missing_deferred: s.missing_deferred,
+            missing_growth_deferred: Some(s.missing_growth_deferred),
             feed_replies: s.feed_replies,
             backoff_reason: s.backoff_reason.map(str::to_owned),
             renewals: s.renewals,

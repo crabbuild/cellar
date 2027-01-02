@@ -209,7 +209,7 @@ Separately observe without scheduling hints, close all listeners before voter lo
 and verify both repairs through targeted resolution. Require every survivor to
 observe removal, resume with a signed successor in staggered order and converge.
 
-Both large fallback trials must defer direct retries. Separate deferred turns from outbound failures during resume.
+Both large fallback trials must defer missing-peer announcements during growth and retry backoff. Report each count separately from failed outbound connections.
 
 ## Partitioned loopback and external storage
 

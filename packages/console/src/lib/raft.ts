@@ -417,6 +417,7 @@ export type RaftDiscovery = {
   missing_requests: number
   missing_failures: number
   missing_deferred: number
+  missing_growth_deferred?: number | null
   feed_replies: number
   backoff_reason: string | null
   renewals: number
