@@ -4,6 +4,7 @@
 //! A directory row is only a candidate. The channel proves both processes.
 mod authority;
 mod body;
+mod group;
 mod host;
 mod wire;
 use crate::application::rpc::discovery as rpc;
@@ -363,11 +364,13 @@ struct Instance {
 }
 
 struct Import {
+    selection: authority::Selection,
     router: super::routing::Router,
     scope: Pin,
     providers: WorkloadPeers,
     calls: Arc<Semaphore>,
     turn: AtomicUsize,
+    empty_roots: AtomicUsize,
     offsets: [AtomicUsize; authority::SHARDS],
 }
 
@@ -379,6 +382,7 @@ pub(crate) struct WorkloadPolicy {
 
 /// The owning host retains credentials. A generation holds only a weak reference.
 pub(crate) struct Directory {
+    verification: wire::Verification,
     split_depth: usize,
     generation: u64,
     limit: usize,

@@ -102,6 +102,10 @@ check-cfg = ["cfg(cellule_internal_tests)", "cfg(cellule_proxy_internals)"]
 disallowed_macros = "forbid"
 
 [[example]]
+name = "discovery-agent"
+path = "../../tools/multi-raft/discovery-agent/main.rs"
+
+[[example]]
 name = "python-package-qualification"
 path = "../../tools/python/install_smoke.rs"
 

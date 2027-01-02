@@ -159,7 +159,7 @@ After default checks, walk 8,192 histories cold on 1,000 nodes. Removing a
 physical birth must invalidate inventory. Live trials run last to conserve ports.
 
 The [named RPC control](../../crates/cellule/tests/support/raft_service_load.rs) compares exact and named connections with generated calls.
-One caller shares readers over 120 operations per window with one, four, then three providers. Counts include background reads.
+One caller shares readers over 120 operations per window with one, four, then three providers. Counts include background reads. See also [ordinary Fleet trials](discovery-agent/README.md).
 
 ### Mixed fleets on loopback
 

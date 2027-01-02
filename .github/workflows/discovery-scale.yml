@@ -27,6 +27,7 @@ jobs:
       - name: Check test selection and overlapping failure model
         run: |
           python3 -m unittest discover -s tools/multi-raft -p test_discovery_scale.py
+          python3 -m unittest discover -s tools/multi-raft -p test_discovery_local.py
           python3 -m unittest discover -s tools/multi-raft -p test_daemon_discovery.py
           python3 tools/multi-raft/models/incident.py
       - name: Verify discovery and quorum alerts

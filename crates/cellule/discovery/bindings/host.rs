@@ -63,6 +63,7 @@ impl Host {
             imports.insert(
                 target.clone(),
                 Import {
+                    selection: Default::default(),
                     router: config
                         .routers
                         .get(&target)
@@ -72,6 +73,7 @@ impl Host {
                     providers,
                     calls: Arc::new(Semaphore::new(outbound)),
                     turn: AtomicUsize::new(rng.next_u32() as usize),
+                    empty_roots: AtomicUsize::new(0),
                     offsets: std::array::from_fn(|_| AtomicUsize::new(rng.next_u32() as usize)),
                 },
             );
@@ -123,6 +125,7 @@ impl Host {
             "empty Fleet service configuration"
         );
         let directory = Arc::new(Directory {
+            verification: Default::default(),
             split_depth: config.split_depth,
             limit: config.limit,
             drain: config.drain,
