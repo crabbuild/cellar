@@ -128,7 +128,9 @@ impl FleetServiceWatch {
 }
 
 /// One authorized named dependency. Clones share the assignment budget
-/// and candidate cursor. No gossip traffic is required for resolution.
+/// and candidate cursor. Standalone resolvers start at independent random
+/// positions in the name index, then rotate through the registered boots.
+/// No gossip traffic is required for resolution.
 #[derive(Clone)]
 pub struct FleetNamedService {
     catalog: FleetCatalog,

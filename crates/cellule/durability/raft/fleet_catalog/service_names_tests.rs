@@ -124,6 +124,18 @@ async fn bounded_selection_rotates_large_names_and_forgets_replaced_boots() -> a
                     .map(candidate)
                     .collect::<Result<Vec<_>>>()?;
                 assert_eq!(reference.len(), size);
+                // A standalone seek key need not be an enrolled node. Every
+                // first choice must still belong to the verified index.
+                let mut external = ServiceSelection {
+                    seek: Some([0xe7; 16]),
+                    ..Default::default()
+                };
+                let mut served = std::collections::BTreeSet::new();
+                for _ in 0..size {
+                    let page = external.select(&catalog, hash, size as u32).await?;
+                    assert!(served.insert(page[0]));
+                }
+                assert_eq!(served, reference.iter().copied().collect());
                 let watch = catalog
                     .watch_candidates(Some(hash), size as u32, (0, 1))
                     .await;
@@ -145,7 +157,7 @@ async fn bounded_selection_rotates_large_names_and_forgets_replaced_boots() -> a
                 // near the end and cross both the wrap and page boundaries.
                 let policy = catalog.service_read_status();
                 let start = size - 3;
-                cursor.last = Some(reference[start - 1].0);
+                cursor.seek = Some(reference[start - 1].0.bytes());
                 for ordinal in start..start + size + 1 {
                     assert!(cursor.hint(policy, 2).is_none());
                     let candidates = match cursor.hint(policy, 1) {

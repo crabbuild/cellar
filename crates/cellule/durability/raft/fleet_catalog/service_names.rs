@@ -26,7 +26,7 @@ pub(crate) struct ServiceSelection {
     source: Option<Source>,
     revision: u64,
     root: Option<[u8; 32]>,
-    last: Option<NodeId>,
+    seek: Option<[u8; 16]>,
     page: Vec<Candidate>,
     offset: usize,
     remaining: usize,
@@ -87,7 +87,7 @@ impl ServiceSelection {
             .take(ATTEMPTS.min(self.page.len()))
             .copied()
             .collect();
-        self.last = Some(self.page[self.offset].0);
+        self.seek = Some(self.page[self.offset].0.bytes());
         self.offset += 1;
         self.remaining -= 1;
         Some(choices)
@@ -104,8 +104,8 @@ impl ServiceSelection {
         }
         if self.root != Some(root) || (self.remaining == 0 && !self.complete) {
             let seek = self
-                .last
-                .map(|id| FleetCursor::after(Some(root), hex::encode(id.bytes())))
+                .seek
+                .map(|key| FleetCursor::after(Some(root), hex::encode(key)))
                 .transpose()?;
             let scan = |after: Option<FleetCursor>, limit| async move {
                 catalog
@@ -119,7 +119,7 @@ impl ServiceSelection {
             };
             let mut from_start = seek.is_none();
             let mut page = scan(seek, PAGE + ATTEMPTS - 1).await?;
-            if page.is_empty() && self.last.is_some() {
+            if page.is_empty() && self.seek.is_some() {
                 page = scan(None, PAGE + ATTEMPTS - 1).await?;
                 from_start = true;
             }
@@ -185,9 +185,20 @@ impl FleetCatalog {
                     return Ok(Vec::new());
                 };
                 if selection.root.is_none() {
-                    // The index hashes the seek key. Independent callers begin
-                    // at different positions even after a simultaneous restart.
-                    selection.last = observer;
+                    // The index hashes the seek key. Standalone callers have
+                    // no observer ID and would otherwise start on the same
+                    // instance. The random key is never a dial candidate.
+                    selection.seek = Some(observer.map_or_else(
+                        || {
+                            let mut key = [0; 16];
+                            rand::RngCore::fill_bytes(
+                                &mut crate::asyncrt::rng("service-selection"),
+                                &mut key,
+                            );
+                            key
+                        },
+                        |node| node.bytes(),
+                    ));
                 }
                 let choices = selection
                     .select(self, root, cut.discovery_service_count())

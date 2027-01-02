@@ -98,6 +98,7 @@ Keep lease and storage safety readers independent of application traffic.
 | Denial or replacement | Advance the invalidation epoch, purge affected routes and reject late results. Never pool across a credential or process change |
 
 - Verify before dialing, after the challenge and on the server. Keep the earliest expiry.
+- Start the [named cursor](../../crates/cellule/durability/raft/fleet_catalog/service_names.rs) at the observer's index position or a random seek key for standalone callers. Only verified catalog entries are eligible.
 - For stable signed batches, upgrade all writers, then call [open_service_read_grants](../../crates/cellule/durability/raft/fleet_catalog/service_grants.rs) with a fresh request. Set shared readers to `Granted`.
 - An open gate protects authority for two seconds from read start. A carried pulse needs the identical signed original, version and clock samples. Failed refreshes refuse admission.
 - Before changing a binding, denial, issuer policy or grant, close the gate by CAS and drain for 3,001 ms including clock uncertainty. Budget for this delay on every retry. Keep gate objects with the catalog.
