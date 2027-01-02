@@ -317,21 +317,32 @@ async fn safety_poll(
     use crate::raft::fleet_catalog::FleetCatalogError;
     let mut current = updates.borrow().1.clone();
     let mut initial = true;
+    let mut last_complete = None;
     while !*stop.borrow() {
         let at = log.domain().mono_ms()?;
         let timeout = Duration::from_secs(5);
         let result = if initial {
             initial = false;
-            reader.refresh(Some(&current), timeout).await
+            reader.refresh(Some(&current), timeout).await.map(Some)
+        } else if last_complete.take() == Some(at / 1000) {
+            // Every slot still reads the mutable authority. Verify the
+            // immutable creation pin once per second, on change or after
+            // any failed poll. Only a complete cut advances the watch.
+            reader.probe(&current, timeout).await
         } else {
-            reader.poll(&current, timeout).await
+            reader.poll(&current, timeout).await.map(Some)
         };
         match result {
-            Ok(trust) => {
+            Ok(None) => {
+                require_local(&current, log)?;
+                last_complete = Some(at / 1000);
+            }
+            Ok(Some(trust)) => {
                 require_local(&trust, log)?;
                 current = transport.install_refreshed_fleet_trust(trust)?;
                 require_local(&current, log)?;
                 updates.send_replace((at, current.clone()));
+                last_complete = Some(at / 1000);
             }
             Err(error @ (FleetCatalogError::Conflict | FleetCatalogError::Corrupt(_))) => {
                 return Err(error.into())

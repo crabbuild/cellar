@@ -837,34 +837,86 @@ impl FleetTrustReader {
             .map_err(|_| FleetCatalogError::Closed)
     }
 
-    // Seal the cohort before the pin GET. Each reader retains its own
-    // turn, absolute timeout, previous trust roots and running-boot check.
-    // Direct refresh, startup and recovery never enter this queue.
+    // Only a complete pin/head pair can renew trust. Direct refresh,
+    // startup and recovery never enter either timer queue.
     pub(crate) async fn poll(
         &self,
         previous: &FleetTrustSnapshot,
         timeout: Duration,
     ) -> Result<FleetTrustSnapshot> {
+        self.poll_inner(previous, timeout, false)
+            .await?
+            .ok_or(FleetCatalogError::Unconfirmed)
+    }
+
+    // A negative change check cannot install a new authorization or move
+    // its clock. Any change requires a complete read in the same turn.
+    pub(crate) async fn probe(
+        &self,
+        previous: &FleetTrustSnapshot,
+        timeout: Duration,
+    ) -> Result<Option<FleetTrustSnapshot>> {
+        self.poll_inner(previous, timeout, true).await
+    }
+
+    async fn poll_inner(
+        &self,
+        previous: &FleetTrustSnapshot,
+        timeout: Duration,
+        probe: bool,
+    ) -> Result<Option<FleetTrustSnapshot>> {
         use crate::bucket::CatalogPurpose;
         let catalog = &self.authorization.catalog;
         let inner = catalog.inner.clone();
-        let group = service_observations::Group {
-            phase: CatalogPurpose::ManagedTrust,
-            generation: 0,
-        };
-        let read = catalog.run(timeout, async {
+        // Keep incomplete observations separate. Seal before the first
+        // GET, including when a changed head forces a second observation.
+        let observe = |head_only: bool| {
             let source = inner.clone();
-            let (head, token) = inner
+            let group = service_observations::Group {
+                phase: CatalogPurpose::ManagedTrust,
+                generation: u64::from(head_only),
+            };
+            inner
                 .managed_polls
                 .enqueue(&inner.domain, group, None, async move {
+                    if head_only {
+                        return source
+                            .read_head()
+                            .await?
+                            .ok_or(FleetCatalogError::MissingRoot);
+                    }
                     let cut = source.current().await?;
                     Ok((cut.head, cut.token))
-                })?
+                })
+        };
+        let read = catalog.run(timeout, async {
+            let (head, token) = observe(probe)?
                 .await
                 .map_err(service_observations::failure)?;
-            let snapshot = inner.snapshot(head, token)?;
+            let mut snapshot = inner.snapshot(head, token)?;
+            if probe {
+                if snapshot.revision() < previous.revision {
+                    return Err(FleetCatalogError::Conflict);
+                }
+                if snapshot.revision() == previous.revision {
+                    // trust_at checks catalog, identity, partitions and the
+                    // canonical digest before returning the previous view.
+                    let same = catalog.trust_at(&snapshot, Some(previous)).await?;
+                    self.authorization.check_running_trust(same)?;
+                    return Ok(None);
+                }
+                let (head, token) = observe(false)?
+                    .await
+                    .map_err(service_observations::failure)?;
+                if head.revision < snapshot.revision()
+                    || (head.revision == snapshot.revision() && head != snapshot.head)
+                {
+                    return Err(FleetCatalogError::Conflict);
+                }
+                snapshot = inner.snapshot(head, token)?;
+            }
             let verified = catalog.trust_at(&snapshot, Some(previous)).await?;
-            self.authorization.check_running_trust(verified)
+            self.authorization.check_running_trust(verified).map(Some)
         });
         inner
             .domain

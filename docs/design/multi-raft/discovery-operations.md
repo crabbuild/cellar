@@ -77,14 +77,14 @@ Keep targeted routing. Never reset down timers or reuse a retired identity.
 
 ## Keep trust current
 
-Keep each host’s safety task independent of endpoint and application queues.
-Read directly at startup. Align subsequent polls to 250 ms on the catalog clock.
-Within that interval, collect up to 64 timers sharing one catalog and execution domain for 10 ms.
-Seal before reading pin and head. Each host checks its own deadline, trust history and boot.
+Poll independently of endpoint and application queues. Start with direct reads.
+Collect 64 timers per catalog, domain and read type for 10 ms before I/O.
+Check each deadline, history and boot. Read the head every 250 ms.
+Verify pin and head once per second, immediately on change and after errors.
 
 | Observation | Required action |
 | --- | --- |
-| Verified pin and head, unchanged trust roots | Reuse verified pages. Advance the observed catalog revision and the local monotonic success time |
+| Unchanged head | Reuse verified pages. Only a full pin and head check advances trust time. Pin-only corruption can take until the next full check to detect |
 | Changed nodes, generations or credential policy | Verify local ownership first. Invalidate affected sessions and pending completions. Require verified new bindings before use |
 | Partial refresh | Keep the last complete revision. Suppress newly affected routes. Never combine pages from different roots |
 | Read timeout or throttling | Back off optional reads first. Block actions requiring fresh proof. Do not infer removal |
@@ -110,7 +110,7 @@ preserve boot and eligibility leave probes running. Hints cannot advance trust.
 - Reserve progress for revocation, returning maintenance nodes and recovery.
   Queue new joins and elective placement behind them. Snapshot a proposed
   descriptor batch by digest and preserve individual operation receipts.
-- At 1,000 hosts budget about 8,000 baseline pin and head reads per second.
+- At 1,000 independent hosts budget 5,000 stable reads/s and up to 11,000/s for changes every slot, before retries or page reads.
   Preflight the provider's sustained and burst limits, bytes and cost. Require
   30% spare capacity above measured peak, including index, lease and archive I/O.
 - On sustained pressure shed elective joins and hint-triggered refreshes.

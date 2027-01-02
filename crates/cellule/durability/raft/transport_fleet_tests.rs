@@ -168,6 +168,15 @@ async fn managed_polls_share_only_pending_io_and_check_each_owner() -> anyhow::R
     // A single pin and head for the timers, plus the independent pair.
     assert_eq!(gets() - before, 4);
     let before = gets();
+    let (a_probe, b_probe, full) = tokio::try_join!(
+        a.probe(&previous, TIMEOUT),
+        b.probe(&previous, TIMEOUT),
+        direct.poll(&previous, TIMEOUT),
+    )?;
+    assert!(a_probe.is_none() && b_probe.is_none());
+    assert_eq!(full.revision(), previous.revision());
+    assert_eq!(gets() - before, 3);
+    let before = gets();
     let (expired, live) = tokio::join!(biased;
         a.poll(&previous, Duration::from_millis(1)),
         b.poll(&previous, TIMEOUT),
@@ -190,6 +199,12 @@ async fn managed_polls_share_only_pending_io_and_check_each_owner() -> anyhow::R
             TIMEOUT,
         )
         .await?;
+    let revoked = a
+        .probe(&previous, TIMEOUT)
+        .await?
+        .expect("changed head requires full trust");
+    assert!(revoked.revoked(leaf));
+    assert!(a.probe(&revoked, TIMEOUT).await?.is_none());
     let (left, right) = tokio::try_join!(a.poll(&previous, TIMEOUT), b.poll(&previous, TIMEOUT))?;
     assert!(left.revoked(leaf) && right.revoked(leaf) && !previous.revoked(leaf));
 
@@ -206,6 +221,14 @@ async fn managed_polls_share_only_pending_io_and_check_each_owner() -> anyhow::R
     assert!(healthy?.revoked(leaf));
     assert!(matches!(fenced, Err(FleetCatalogError::Conflict)));
     assert_eq!(gets() - before, 2);
+    assert!(matches!(
+        b.probe(&revoked, TIMEOUT).await,
+        Err(FleetCatalogError::Conflict)
+    ));
+    assert!(matches!(
+        b.probe(&changed, TIMEOUT).await,
+        Err(FleetCatalogError::Conflict)
+    ));
     fixture.close().await
 }
 
@@ -223,6 +246,10 @@ async fn rooted_trust_rejects_unenrolled_views_and_changed_pins() -> anyhow::Res
         .trust_snapshot(TIMEOUT)
         .await?;
     assert_ne!(first.catalog(), other.catalog());
+    assert!(matches!(
+        authorization.trust_reader().probe(&other, TIMEOUT).await,
+        Err(FleetCatalogError::Conflict)
+    ));
     assert!(authorization
         .refresh_trust(Some(&other), TIMEOUT)
         .await

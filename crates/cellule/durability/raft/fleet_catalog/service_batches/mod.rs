@@ -2,6 +2,7 @@
 
 //! An opt-in writer for listener-owned availability. A cohort shares one
 //! CAS and one confirmation. The catalog remains the publication authority.
+mod confirmation;
 mod rollout;
 pub use rollout::FleetHeartbeatChange;
 
@@ -312,6 +313,7 @@ pub(super) struct HeartbeatIo {
     pub(super) before: service_observations::Queue<(Head, String)>,
     pub(super) after: service_observations::Queue<(Head, String)>,
     shards: [service_observations::Queue<Option<Arc<ShardRead>>>; SHARDS],
+    enrolled: confirmation::Confirmations,
     confirmations: [service_observations::Queue<Option<Arc<ShardRead>>>; SHARDS],
     latest: [Decoded; SHARDS],
     history: [Decoded; SHARDS],
@@ -341,6 +343,7 @@ impl Default for HeartbeatIo {
             // Reply delivery and separate authority checks spread a writer's
             // cohort across several ticks. This wait is inside the publisher
             // turn and never delays admission or extends the previous lease.
+            enrolled: Default::default(),
             confirmations: std::array::from_fn(|_| service_observations::Queue::collecting(4)),
             latest: std::array::from_fn(|_| Default::default()),
             history: std::array::from_fn(|_| Default::default()),
@@ -536,6 +539,7 @@ struct Pending {
     pulse: Pulse,
     grant: Grant,
     deadline: u64,
+    confirmation: Option<confirmation::Sender>,
     reply: oneshot::Sender<Result<Receipt>>,
 }
 
@@ -1313,11 +1317,22 @@ impl FleetCatalog {
                 None => (active_index, 2100),
             };
             let first = candidate(attempted)?;
-            let mut response = asyncrt::timeout(
-                Duration::from_millis(budget),
-                first.submit(&request(first)?),
+            let frame = request(first)?;
+            let (pin, epoch) = first.writer();
+            let enrollment = confirmation_generation(
+                share_confirmations && retry.is_none() && epoch.is_some(),
+                body.sequence,
+                true,
+                self.service_read_status(),
             )
-            .await;
+            .and_then(|generation| {
+                self.inner
+                    .heartbeat_io
+                    .enrolled
+                    .enroll(&self.inner.domain, &frame, pin, generation)
+            });
+            let mut response =
+                asyncrt::timeout(Duration::from_millis(budget), first.submit(&frame)).await;
             if let Some(i) = standby.filter(|_| attempted == active_index) {
                 if !matches!(response, Ok(Ok(true)))
                     && lane.standby(*retry, active_index, count) == Some(i)
@@ -1338,9 +1353,20 @@ impl FleetCatalog {
                 matches!(response, Ok(Ok(true))),
                 self.service_read_status(),
             );
-            let mut state = self
-                .read_service_state(node, ReadPurpose::Confirm(generation))
-                .await?;
+            let shared = enrollment
+                .and_then(|e| e.finish(generation))
+                .filter(|proof| {
+                    attempted == active_index
+                        && lane.active.load(Ordering::Acquire) == active_index
+                        && Some(proof.committed.batch.writer) == epoch
+                });
+            let mut state = match shared {
+                Some(proof) => Some(self.confirm_readback(&proof, &pulse, node, grant).await?),
+                None => {
+                    self.read_service_state(node, ReadPurpose::Confirm(generation))
+                        .await?
+                }
+            };
             if generation.is_some_and(|g| self.service_read_status().generation != g) {
                 state = self
                     .read_service_state(node, ReadPurpose::Confirm(None))
@@ -1398,7 +1424,7 @@ impl FleetCatalog {
             }
             return Ok(proof);
         }
-        self.enqueue(writer, grant, pulse, deadline).await
+        self.enqueue(writer, grant, pulse, deadline, None).await
     }
 
     pub(crate) fn is_batch_writer(&self) -> bool {
@@ -1408,7 +1434,7 @@ impl FleetCatalog {
             .is_some_and(|w| w.route.is_none())
     }
 
-    pub(crate) async fn receive_heartbeat(&self, bytes: &[u8]) -> Result<()> {
+    pub(crate) async fn receive_heartbeat(&self, bytes: &[u8], pin: [u8; 32]) -> Result<()> {
         let writer = self
             .inner
             .service_batches
@@ -1428,7 +1454,15 @@ impl FleetCatalog {
             return Err(FleetCatalogError::Conflict);
         }
         let deadline = asyncrt::mono_ms().saturating_add(2000);
-        self.enqueue(writer, grant, pulse, deadline).await.map(drop)
+        let confirmation = self.inner.heartbeat_io.enrolled.claim(
+            &self.inner.domain,
+            bytes,
+            pin,
+            self.service_read_status().generation,
+        );
+        self.enqueue(writer, grant, pulse, deadline, confirmation)
+            .await
+            .map(drop)
     }
 
     async fn enqueue(
@@ -1437,6 +1471,7 @@ impl FleetCatalog {
         grant: Grant,
         pulse: Pulse,
         deadline: u64,
+        confirmation: Option<confirmation::Sender>,
     ) -> Result<Receipt> {
         let renewal = pulse.op.body.sequence > 1;
         let lane = &writer.lanes[usize::from(grant.shard)];
@@ -1451,6 +1486,7 @@ impl FleetCatalog {
                 pulse,
                 grant,
                 deadline,
+                confirmation,
                 reply,
             });
         }
@@ -1681,6 +1717,10 @@ impl FleetCatalog {
             };
         };
         let confirmed = self.writer_cut(renewal).await?;
+        let token = &committed.token;
+        let exact_put =
+            !token.is_empty() && token.len() <= 1024 && matches!(put, Ok(Some(t)) if t == *token);
+        let mut proof = None;
         for (p, endpoint) in self.pulse_endpoints(&confirmed, admitted).await {
             let result = async {
                 let endpoint = endpoint?;
@@ -1689,10 +1729,20 @@ impl FleetCatalog {
                     .ok_or(FleetCatalogError::Conflict)
             }
             .await;
+            if exact_put && result.is_ok() {
+                if let Some(sender) = p.confirmation {
+                    let shared = proof.get_or_insert_with(|| {
+                        Arc::new(confirmation::Proof {
+                            committed: committed.clone(),
+                            head: confirmed.head.clone(),
+                        })
+                    });
+                    let _ = sender.send(shared.clone());
+                }
+            }
             let _ = p.reply.send(result);
         }
-        let token = &committed.token;
-        if !token.is_empty() && token.len() <= 1024 && matches!(put, Ok(Some(t)) if t == *token) {
+        if exact_put {
             *base = Some(RenewalBase { committed, start });
         }
         Ok(())
