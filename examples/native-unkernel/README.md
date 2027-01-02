@@ -209,11 +209,11 @@ digest=$(./target/debug/cellule image inspect "$work/debian" --json | python3 -c
 ```
 
 Pin the root SHA-256 for verification by `Image::with_rootfs`. The [launcher](../../crates/cellule/cli/native_deploy/pack_oci.py) preserves
-the working directory, environment and entrypoint. Arguments replace CMD.
-Protect private image settings.
+the working directory, environment and entrypoint. Arguments replace CMD. Protect private image settings.
 
-For trusted builds, `oci build` requires a private absolute `CELLULE_UNKERNEL_CACHE` and uses 1 GiB of RAM, guest JIT and a 30-minute lifetime.
-The manual SDK mode [linux-repository](../../tools/qualification/unkernel/repository.py) checks committed `cellule-logic` source and runs its library and integration tests offline in separate ARM64 guests on ARM64 and x86-64 Linux hosts.
+Trusted `oci build` jobs require a private absolute `CELLULE_UNKERNEL_CACHE` and use 1 GiB RAM, guest JIT and a 30-minute lifetime.
+- [linux-repository](../../tools/qualification/unkernel/repository.py) checks and tests committed `cellule-logic` in separate offline ARM64 guests on ARM64 and x86-64 Linux hosts.
+- [linux-dependencies](../../tools/qualification/unkernel/dependencies.py) caches Cargo registry archives and the index, vendors a verified subset of the workspace lock and warms third-party dependencies on ARM64. On both hosts a fresh offline ARM64 guest compiles `cellule-native` and `cellule-egress` from source and runs their library and integration tests.
 
 ### Choose the command user
 

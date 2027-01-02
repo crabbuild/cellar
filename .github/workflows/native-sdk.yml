@@ -40,6 +40,7 @@ on:
           - linux-comparison
           - linux-jit-paired
           - linux-repository
+          - linux-dependencies
           - linux-paired-matrix
           - linux-hvf
           - nightly
@@ -224,8 +225,46 @@ jobs:
           name: unkernel-hvf
           path: ${{ runner.temp }}/hvf.json
           if-no-files-found: error
+  linux_dependency_image:
+    if: inputs.mode == 'linux-dependencies'
+    name: Prepare offline ARM64 Rust dependencies
+    runs-on: ubuntu-22.04-arm
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - uses: actions/cache@v5
+        id: registry
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+          key: guest-registry-${{ env.RUST_VERSION }}-${{ hashFiles('Cargo.lock') }}
+      - name: Populate the registry cache and build the offline image
+        env:
+          RUSTUP_TOOLCHAIN: ${{ env.RUST_VERSION }}
+          CARGO_NET_OFFLINE: ${{ steps.registry.outputs.cache-hit == 'true' }}
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          python3 -m unittest tools.qualification.unkernel.test_dependencies
+          cargo fetch --locked
+          python3 -m tools.qualification.unkernel.dependencies "$RUNNER_TEMP/rust-guest"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: rust-guest-${{ github.sha }}
+          path: ${{ runner.temp }}/rust-guest/
+          retention-days: 1
+          compression-level: 1
+          if-no-files-found: error
   linux_repository:
-    if: inputs.mode == 'linux-repository'
+    needs: linux_dependency_image
+    if: >-
+      !cancelled() && (inputs.mode == 'linux-repository' ||
+      (inputs.mode == 'linux-dependencies' && needs.linux_dependency_image.result == 'success'))
     name: Cellule Rust CI in ARM64 guests on ${{ matrix.arch }}
     strategy:
       fail-fast: false
@@ -246,14 +285,25 @@ jobs:
           rustup toolchain install "$RUST_VERSION" --profile minimal
           python3 tools/qualification/unkernel/fetch.py
           cargo build --release --locked -j2 -p cellule-container --features unkernel-wasmtime --example native-unkernel
+      - uses: actions/download-artifact@v7
+        if: inputs.mode == 'linux-dependencies'
+        with:
+          name: rust-guest-${{ github.sha }}
+          path: ${{ runner.temp }}/rust-guest
+      - name: Compile and test dependency-heavy crates in a fresh guest
+        if: inputs.mode == 'linux-dependencies'
+        run: |
+          python3 -m tools.qualification.unkernel.native dependencies target/release/examples/native-unkernel \
+            "$RUNNER_TEMP/repository" --expect-arch "${{ matrix.arch }}" --bundle "$RUNNER_TEMP/rust-guest"
       - name: Check committed source and run nextest in separate disposable guests
+        if: inputs.mode == 'linux-repository'
         run: |
           python3 -m tools.qualification.unkernel.native repository target/release/examples/native-unkernel \
             "$RUNNER_TEMP/repository" --expect-arch "${{ matrix.arch }}"
       - uses: actions/upload-artifact@v6
         if: ${{ !cancelled() }}
         with:
-          name: linux-repository-${{ matrix.arch }}-${{ github.sha }}
+          name: ${{ inputs.mode }}-${{ matrix.arch }}-${{ github.sha }}
           path: ${{ runner.temp }}/repository/*.json
           if-no-files-found: error
   paired_linux_jit:

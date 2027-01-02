@@ -11,7 +11,7 @@ import subprocess
 import tempfile
 import time
 
-from . import applications, compare, repository
+from . import applications, compare, dependencies, repository
 from .compare import BASE_KERNEL
 from .fetch import SMP_SHA256
 from .soak import ELF_MACHINES, digest, require_native
@@ -398,10 +398,11 @@ def paired_performance(binary, baseline, kernel, output, rounds=60):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("suite", choices=("applications", "repository", "checkpoints", "staging",
+    parser.add_argument("suite", choices=("applications", "repository", "dependencies", "checkpoints", "staging",
                                         "mixed", "performance", "ninep", "paired"))
     parser.add_argument("binary", type=Path)
     parser.add_argument("output", type=Path, help="new directory for JSON reports only")
+    parser.add_argument("--bundle", type=Path, help="dependencies only: prepared ARM64 guest image directory")
     parser.add_argument("--baseline", type=Path, help="native comparison binary for paired runs")
     parser.add_argument("--expect-arch", choices=ELF_MACHINES, required=True)
     parser.add_argument("--unrestricted", action="store_true",
@@ -410,6 +411,8 @@ def main():
     counts.add_argument("--commits", type=int, help="total commits split across 2, 8 and 16 vCPUs")
     counts.add_argument("--rounds", type=int, help="commits per guest CPU count or samples per paired process")
     args = parser.parse_args()
+    if (args.suite == "dependencies") != (args.bundle is not None):
+        parser.error("dependencies requires --bundle and other suites forbid it")
     if (args.suite == "paired") != (args.baseline is not None):
         parser.error("paired requires --baseline and other suites forbid it")
     if args.unrestricted and args.suite != "mixed":
@@ -447,6 +450,8 @@ def main():
         applications.run(binary, kernel, args.output)
     elif args.suite == "repository":
         repository.run(binary, kernel, args.output)
+    elif args.suite == "dependencies":
+        dependencies.run(binary, kernel, args.output, args.bundle)
     elif args.suite == "paired":
         baseline = args.baseline.resolve()
         require_native(baseline, args.expect_arch)
