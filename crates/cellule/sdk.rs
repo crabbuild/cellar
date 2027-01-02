@@ -201,7 +201,7 @@ pub use crate::deploy::{
 pub use crate::discovery::bindings::{
     FleetBindingError, FleetServiceBindings, FleetServiceTarget, WorkloadPeers,
 };
-pub use crate::discovery::routing::ServiceRouting;
+pub use crate::discovery::routing::{FleetAssignmentTraffic, ServiceRouting};
 pub use crate::engine_api::{
     Compat, HttpChunkStream, HttpResponse, HttpResponseWebSocket, ModuleSource, QueueBinding,
     RequestBody, RpcData, SharedWebSocket, WorkerConfigOptions, WorkflowBinding, WsTarget,

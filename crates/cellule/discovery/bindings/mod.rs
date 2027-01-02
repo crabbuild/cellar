@@ -5,6 +5,7 @@
 mod authority;
 mod body;
 mod host;
+mod reads;
 mod wire;
 use crate::application::rpc::discovery as rpc;
 
@@ -363,6 +364,7 @@ struct Instance {
 }
 
 struct Import {
+    hints: [parking_lot::Mutex<Option<authority::Hint>>; authority::SHARDS],
     router: super::routing::Router,
     scope: Pin,
     providers: WorkloadPeers,
@@ -379,6 +381,7 @@ pub(crate) struct WorkloadPolicy {
 
 /// The owning host retains credentials. A generation holds only a weak reference.
 pub(crate) struct Directory {
+    reads: reads::Pool,
     split_depth: usize,
     generation: u64,
     limit: usize,

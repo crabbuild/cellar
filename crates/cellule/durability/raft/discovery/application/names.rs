@@ -171,6 +171,7 @@ impl FleetNamedService {
     /// Configure this dependency before cloning it for concurrent callers.
     pub fn with_routing(mut self, policy: ServiceRouting) -> Self {
         self.router = Router::new(&policy);
+        self.cursor = Default::default();
         self
     }
 
@@ -247,6 +248,7 @@ impl FleetNamedService {
                             self.name.digest,
                             &self.cursor,
                             observer.map(|b| b.node),
+                            self.router.reuse_candidates(),
                             timeout,
                         )
                         .await?;
@@ -295,11 +297,16 @@ impl FleetNamedService {
                             }
                             readers.entry((id, boot)).or_default().clone()
                         });
-                        match Box::pin(
+                        let connected = Box::pin(
                             resolver.connect_boot(Duration::from_millis(remaining), Some(boot)),
                         )
-                        .await
-                        {
+                        .await;
+                        if connected.is_err() && self.router.reuse_candidates() {
+                            if let Ok(mut cursor) = self.cursor.try_lock() {
+                                cursor.invalidate();
+                            }
+                        }
+                        match connected {
                             Ok(mut connection) => {
                                 permit.verified();
                                 connection.assignment = Some(permit);

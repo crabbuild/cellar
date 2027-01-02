@@ -41,6 +41,7 @@ pub struct CatalogTraffic {
 /// independent spawned jobs, is counted as other. No endpoint or key labels.
 #[derive(Clone, Copy, Debug, Default, serde::Serialize)]
 pub struct CatalogActivity {
+    pub named_selection: ObjectTraffic,
     pub client_resolve: ObjectTraffic,
     pub client_confirm: ObjectTraffic,
     pub server_admit: ObjectTraffic,
@@ -60,6 +61,7 @@ tokio::task_local! {
 
 #[derive(Clone, Copy, Default, Eq, PartialEq)]
 pub(crate) enum CatalogPurpose {
+    NamedSelection,
     ClientResolve,
     ClientConfirm,
     ServerAdmit,
@@ -124,6 +126,7 @@ impl CatalogTraffic {
             Group::Authority => &mut self.authority,
         };
         let activity = match purpose {
+            CatalogPurpose::NamedSelection => &mut self.activity.named_selection,
             CatalogPurpose::ClientResolve => &mut self.activity.client_resolve,
             CatalogPurpose::ClientConfirm => &mut self.activity.client_confirm,
             CatalogPurpose::ServerAdmit => &mut self.activity.server_admit,

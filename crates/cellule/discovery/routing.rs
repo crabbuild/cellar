@@ -15,10 +15,30 @@ const SLOTS: usize = 1024;
 
 type Key = [u8; 32];
 
+/// Ordinary Fleet assignment I/O across clones of one routing policy.
+/// Counts adapter requests, excluding internal provider retries, watches,
+/// registration, background leases and catalog traffic.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FleetAssignmentTraffic {
+    pub selection_gets: u64,
+    pub publication_gets: u64,
+    pub lease_gets: u64,
+    pub read_bytes: u64,
+    pub failed_gets: u64,
+    pub cancelled_gets: u64,
+    pub elapsed_us: u64,
+    pub shared_waiters: u64,
+    pub candidate_hits: u64,
+    pub verified_assignments: u64,
+}
+
 /// Per-dependency routing policy. Ties retain the directory's rotating order.
 /// By default, three failed handshakes isolate a publication for five seconds.
 #[derive(Clone)]
 pub struct ServiceRouting {
+    pub(crate) reuse: bool,
+    pub(crate) coalesce: bool,
+    pub(crate) traffic: Arc<Mutex<FleetAssignmentTraffic>>,
     local: Arc<BTreeSet<String>>,
     capacity: usize,
     threshold: u16,
@@ -28,6 +48,9 @@ pub struct ServiceRouting {
 impl Default for ServiceRouting {
     fn default() -> Self {
         Self {
+            reuse: false,
+            coalesce: false,
+            traffic: Default::default(),
             local: Default::default(),
             capacity: usize::MAX,
             threshold: 3,
@@ -37,6 +60,28 @@ impl Default for ServiceRouting {
 }
 
 impl ServiceRouting {
+    /// Reuse positive candidate hints for up to one second. New instances
+    /// may take that long to enter the sample. Every dial still verifies
+    /// current authority. Disabled by default.
+    pub fn reuse_candidates(mut self, enabled: bool) -> Self {
+        self.reuse = enabled;
+        self
+    }
+
+    /// Collect concurrent Fleet reads for one millisecond per object and
+    /// handshake phase. Configure both peers to share on both sides.
+    /// Disabled by default. Managed readers have their own catalog policy.
+    pub fn coalesce_fleet_reads(mut self, enabled: bool) -> Self {
+        self.coalesce = enabled;
+        self
+    }
+
+    /// Snapshot the counters shared by clones, including both directions
+    /// if callers and providers use the same policy.
+    pub fn fleet_assignment_traffic(&self) -> FleetAssignmentTraffic {
+        *self.traffic.lock()
+    }
+
     /// Platform-supplied members of the caller's zone. Use Fleet node names
     /// or lowercase hex catalog node IDs. Remote candidates remain eligible.
     pub fn prefer_zone(mut self, nodes: impl IntoIterator<Item = String>) -> Self {
@@ -110,6 +155,10 @@ pub(crate) enum Refusal {
 }
 
 impl Router {
+    pub(crate) fn reuse_candidates(&self) -> bool {
+        self.policy.reuse
+    }
+
     pub(crate) fn new(policy: &ServiceRouting) -> Self {
         Self {
             policy: policy.clone(),
