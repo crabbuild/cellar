@@ -22,8 +22,16 @@ def interruption(take):
     take("repair Witnessed: verified 4 quorum writes across 2 groups")
     first = batch("Joint")
     take("repair interrupted: 999 listeners suspended with joint reservation retained and controller stopped")
+    [loss] = take(r"repair second loss: group ([01]) revision ([1-9]\d*) stopped ([123]) "
+                  r"partitioned ([123]) leader ([1234]) blocked ([1-9]\d*) surviving replies ([1-9]\d*) "
+                  r"no write receipt or ReadIndex")
+    group, revision, stopped, partitioned, leader, blocked, replies = map(int, loss)
+    if (group, revision) != first or len({stopped, partitioned, leader}) != 3:
+        raise ValueError("Second loss did not leave only the incoming majority at the held joint revision")
     take("repair interrupted: verified 996 original service process echoes")
-    if batch("Suspended") != first or batch("Restarted") != first:
+    restored = batch("Suspended")
+    take("repair second loss: reconciled original command under both majorities")
+    if restored != first or batch("Restarted") != first:
         raise ValueError("Joint membership changed across the controller restart")
     second = batch("Second")
     if second[0] == first[0]:
@@ -31,6 +39,9 @@ def interruption(take):
     take("repair restarted: verified original operation, 1 isolation and 2 settled movements")
     return dict(joint_revisions={str(group): revision for group, revision in (first, second)},
                 interrupted_group=first[0], suspended=999, process_echoes=996,
+                second_loss=dict(stopped=stopped, partitioned=partitioned, leader=leader,
+                                 blocked_frames=blocked, surviving_replies=replies,
+                                 quorum_receipts=0, membership_proofs=0, reconciled_commands=1),
                 quorum_writes=20, repair_replays=20, isolations=1, settled_movements=2)
 
 

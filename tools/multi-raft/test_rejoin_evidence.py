@@ -95,8 +95,10 @@ def interrupted():
 repair Witnessed: verified 4 quorum writes across 2 groups
 repair Joint: verified 4 quorum writes across 2 groups, group 1 joint at revision 84
 repair interrupted: 999 listeners suspended with joint reservation retained and controller stopped
+repair second loss: group 1 revision 84 stopped 2 partitioned 3 leader 1 blocked 18 surviving replies 8 no write receipt or ReadIndex
 repair interrupted: verified 996 original service process echoes
 repair Suspended: verified 4 quorum writes across 2 groups, group 1 joint at revision 84
+repair second loss: reconciled original command under both majorities
 repair Restarted: verified 4 quorum writes across 2 groups, group 1 joint at revision 84
 repair Second: verified 4 quorum writes across 2 groups, group 0 joint at revision 90
 repair restarted: verified original operation, 1 isolation and 2 settled movements""")
@@ -107,6 +109,25 @@ repair restarted: verified original operation, 1 isolation and 2 settled movemen
 
 
 class RejoinEvidenceTests(unittest.TestCase):
+    def test_second_loss_requires_a_live_new_majority_and_reconciliation(self):
+        trial = interrupted()
+        report = evidence.trial(trial, 7, rustfs=True, interrupted=True)
+        self.assertEqual(report["interruption"]["second_loss"], dict(
+            stopped=2, partitioned=3, leader=1, blocked_frames=18, surviving_replies=8,
+            quorum_receipts=0, membership_proofs=0, reconciled_commands=1))
+        for old, new in (("group 1 revision", "group 0 revision"), ("revision 84 stopped", "revision 85 stopped"),
+                         ("partitioned 3", "partitioned 2"), ("partitioned 3", "partitioned 4"),
+                         ("leader 1", "leader 3"), ("leader 1", "leader 2"), ("blocked 18", "blocked 0"),
+                         ("surviving replies 8", "surviving replies 0"), ("no write receipt", "write receipt"),
+                         ("reconciled original", "reconciled another")):
+            with self.subTest(old=old), self.assertRaises(ValueError):
+                evidence.trial(trial.replace(old, new, 1), 7, rustfs=True, interrupted=True)
+        for line in trial.splitlines():
+            if line.startswith("repair second loss:"):
+                for replacement in ("", line + "\n" + line):
+                    with self.assertRaises(ValueError):
+                        evidence.trial(trial.replace(line, replacement), 7, rustfs=True, interrupted=True)
+
     def test_restart_must_keep_the_same_joint_cut_and_cover_both_replacements(self):
         trial = interrupted()
         report = evidence.trial(trial, 7, rustfs=True, interrupted=True)

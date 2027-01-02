@@ -429,7 +429,12 @@ impl Registry {
     }
 }
 
+#[cfg(test)]
+type StepFilter = Box<dyn Fn(GroupHistory, &Message) -> bool + Send + Sync>;
+
 struct State {
+    #[cfg(test)]
+    step_filter: parking_lot::Mutex<Option<StepFilter>>,
     performance: Arc<super::performance::Registry>,
     domain: DomainToken,
     runtime: CellGroupRuntime,
@@ -554,6 +559,8 @@ impl RaftTransport {
         let seed_recovery_memory = options.max_seed_recovery_bytes;
         let performance = runtime.log().performance();
         let state = Arc::new(State {
+            #[cfg(test)]
+            step_filter: Default::default(),
             performance,
             domain,
             runtime,
@@ -640,6 +647,28 @@ impl RaftTransport {
             worker.listen_queries(query).await;
         })?;
         Ok(service)
+    }
+
+    /// Interrupt authenticated Raft frames on this listener, including
+    /// pooled connections. Application, catalog and gossip I/O stay live.
+    #[cfg(test)]
+    pub(crate) fn filter_steps(
+        &self,
+        filter: impl Fn(GroupHistory, &Message) -> bool + Send + Sync + 'static,
+    ) -> impl Drop + '_ {
+        struct Reset<'a>(&'a State);
+
+        impl Drop for Reset<'_> {
+            fn drop(&mut self) {
+                self.0.step_filter.lock().take();
+            }
+        }
+
+        let state = &self.handle.0;
+        let mut slot = state.step_filter.lock();
+        assert!(slot.is_none());
+        *slot = Some(Box::new(filter));
+        Reset(state)
     }
 
     pub fn control_address(&self) -> SocketAddr {
@@ -1278,6 +1307,13 @@ impl State {
             let message = header.verify_body(&body, &self.options)?;
             // Routing/configuration may have changed while reading the body.
             self.authorize(&header)?;
+            #[cfg(test)]
+            if let Some(allow) = self.step_filter.lock().as_ref() {
+                let (source, _) = header.route.decode_group()?;
+                if !allow(source.scope, &message) {
+                    return Err(TransportError::Timeout);
+                }
+            }
             let admission = self.performance.timer(match lane {
                 Lane::Control => Operation::ControlAdmit,
                 Lane::Data => Operation::DataAdmit,

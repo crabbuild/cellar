@@ -1,12 +1,13 @@
 // Copyright 2026 Cellule Project Authors. Licensed under Apache-2.0.
 
-//! Interrupt an admitted replacement at joint consensus. Only the movement
-//! evidence source is delayed. Quorum, fencing and settlement run normally.
+//! Interrupt an admitted replacement at joint consensus. Delay movement
+//! evidence and partition a second voter without changing quorum policy.
 use super::*;
 use cellule::raft::hosting::{
     FleetGroupArchiveVerifier, FleetMovementEvidence, FleetMovementExecutionRequest,
-    FleetMovementService, FleetPendingMovement,
+    FleetMovementService, FleetPendingMovement, RuntimeError,
 };
+use cellule::raft::verification::cell_groups::{dispatch_fault, DispatchFault};
 use service_fleet::AssignmentLoad;
 
 const STAGES: [&str; 5] = ["Witnessed", "Joint", "Suspended", "Restarted", "Second"];
@@ -103,6 +104,19 @@ struct Decision {
     delta: i64,
 }
 
+struct Pending {
+    group: usize,
+    barrier: u64,
+    options: CommandOptions,
+}
+
+fn next_write(count: usize) -> Result<CommandOptions> {
+    let client = ClientId::new([u8::try_from(110 + count)?; 16])?;
+    let id = CommandId::new(client, 1)?;
+    let until = u64::try_from(crate::asyncrt::wall_ms())? + 300_000;
+    Ok(CommandOptions::new(id, until))
+}
+
 pub(super) struct Incident {
     gate: Arc<Gate>,
     origin: RaftCells,
@@ -165,13 +179,164 @@ impl Incident {
         Ok(proof.barrier().index.get())
     }
 
+    // With the first voter already stopped, partition an original follower.
+    // The new set can still exchange Raft messages with a majority. The old
+    // set cannot. Keep the exact command for reconciliation after reconnect.
+    async fn second_loss(
+        &mut self,
+        joint: Joint,
+        seed: &SeededCells,
+        load: Option<&AssignmentLoad>,
+    ) -> Result<Pending> {
+        use ::raft::prelude::MessageType;
+        let inputs = &self.gate.inputs;
+        let history = inputs.histories[joint.group];
+        let barrier = self.prove_joint(joint).await?;
+        let origin = RaftCellsOperator::new(&self.origin).group(history)?;
+        let leader = origin
+            .status()
+            .await?
+            .leader
+            .context("missing joint leader")?;
+        let lost = self.obsolete as u64 + 1;
+        let voters: Vec<_> = (1..=4).filter(|id| *id != lost).collect();
+        ensure!(voters.len() == inputs.hosts.len() && lost <= 3);
+        let isolated = voters
+            .iter()
+            .copied()
+            .find(|id| *id != leader && *id != 4)
+            .context("no original follower")?;
+        let position = voters
+            .iter()
+            .position(|id| *id == leader)
+            .context("leader outside new set")?;
+        let primary = RaftCellsOperator::new(&inputs.hosts[position]).group(history)?;
+        let prior = primary.status().await?;
+        ensure!(prior.ready && prior.leader == Some(leader));
+        let cell = self.origin.cell(seed.cells[1].clone())?;
+        let add = cell.contract("Add")?;
+        let options = next_write(self.decisions[joint.group].len())?;
+        let blocked = Arc::new(AtomicUsize::new(0));
+        let replies = Arc::new(AtomicUsize::new(0));
+        let filters: Vec<_> = inputs
+            .hosts
+            .iter()
+            .map(|host| {
+                let blocked = blocked.clone();
+                let replies = replies.clone();
+                host.transport().filter_steps(move |scope, message| {
+                    if message.from == isolated || message.to == isolated {
+                        if scope == history {
+                            blocked.fetch_add(1, Ordering::Relaxed);
+                        }
+                        return false;
+                    }
+                    if scope == history
+                        && message.to == leader
+                        && message.from != leader
+                        && message.get_msg_type() == MessageType::MsgHeartbeatResponse
+                    {
+                        replies.fetch_add(1, Ordering::Relaxed);
+                    }
+                    true
+                })
+            })
+            .collect();
+        let timeout = Duration::from_secs(2);
+        let mut attempt = options.clone();
+        attempt.timeout = timeout;
+        let (write, read, echoes) = tokio::join!(
+            cell.command(&add, 1i64.to_be_bytes().to_vec(), attempt),
+            primary.quorum_membership(timeout),
+            async {
+                match load {
+                    Some(load) => Box::pin(load.verify_processes()).await,
+                    None => Ok(0),
+                }
+            }
+        );
+        self.echoes = echoes?;
+        let error = write
+            .err()
+            .context("quorum write acknowledged without old majority")?;
+        ensure!(
+            error.command == options.id
+                && (error.ambiguous
+                    || matches!(
+                        error.cause.refusal(),
+                        Some(CommandFailure::Unavailable | CommandFailure::NotLeader { .. })
+                    )
+                    || matches!(
+                        dispatch_fault(&error.cause),
+                        Some(DispatchFault::Runtime(
+                            RuntimeError::DeadlineExceeded | RuntimeError::NotLeader
+                        ))
+                    )),
+            "unexpected second-loss write failure: {error}"
+        );
+        ensure!(
+            matches!(
+                read,
+                Err(RuntimeError::DeadlineExceeded
+                    | RuntimeError::NotReady
+                    | RuntimeError::NotLeader)
+            ),
+            "fresh membership proof did not fail closed"
+        );
+        let blocked = blocked.load(Ordering::Relaxed);
+        let replies = replies.load(Ordering::Relaxed);
+        ensure!(
+            blocked > 0 && replies > 0,
+            "second loss blocked={blocked} replies={replies}"
+        );
+        ensure!(
+            primary.status().await?.committed == prior.committed,
+            "joint commit advanced without old majority"
+        );
+        eprintln!("repair second loss: group {} revision {} stopped {lost} partitioned {isolated} leader {leader} blocked {blocked} surviving replies {replies} no write receipt or ReadIndex", joint.group, joint.revision);
+        if load.is_some() {
+            eprintln!(
+                "repair interrupted: verified {} original service process echoes",
+                self.echoes
+            );
+        }
+        drop(filters);
+        // A temporary partition may have forced a new election. Wait for
+        // both histories to have a leader before retrying any business work.
+        crate::asyncrt::timeout(fixture::LEADER_TIMEOUT, async {
+            for &history in &inputs.histories {
+                let group = RaftCellsOperator::new(&self.origin).group(history)?;
+                loop {
+                    match group.quorum_membership(Duration::from_secs(1)).await {
+                        Ok(_) => break,
+                        Err(
+                            RuntimeError::NotReady
+                            | RuntimeError::NotLeader
+                            | RuntimeError::DeadlineExceeded,
+                        ) => crate::asyncrt::sleep(Duration::from_millis(50)).await,
+                        Err(error) => return Err(error),
+                    }
+                }
+            }
+            Ok::<_, RuntimeError>(())
+        })
+        .await
+        .context("original voter did not restore both majorities")??;
+        Ok(Pending {
+            group: joint.group,
+            barrier,
+            options,
+        })
+    }
+
     async fn batch(
         &mut self,
         seeds: &[SeededCells],
         stage: &str,
         joint: Option<Joint>,
+        mut pending: Option<Pending>,
     ) -> Result<()> {
-        let before = match joint {
+        let mut before = match joint {
             Some(j) => self.prove_joint(j).await?,
             None => 0,
         };
@@ -182,14 +347,22 @@ impl Incident {
             let cell = self.origin.cell(seed.cells[1].clone())?;
             let log = &mut self.decisions[group];
             for delta in [1i64, -1] {
-                let client = ClientId::new([u8::try_from(110 + log.len())?; 16])?;
-                let id = CommandId::new(client, 1)?;
-                let until = u64::try_from(crate::asyncrt::wall_ms())? + 300_000;
+                let options = if let Some(retry) = pending.take_if(|p| p.group == group) {
+                    // The unacknowledged proposal could have committed during
+                    // reconnection, before the post-heal membership proof.
+                    ensure!(delta == 1 && joint.is_some_and(|j| j.group == group));
+                    before = retry.barrier;
+                    retry.options
+                } else {
+                    next_write(log.len())?
+                };
+                let id = options.id;
+                let until = options.retry_until_ms;
                 let receipt = cell
                     .command(
                         &cell.contract("Add")?,
                         delta.to_be_bytes().to_vec(),
-                        CommandOptions::new(id, until),
+                        options,
                     )
                     .await
                     .with_context(|| format!("{stage} repair write on group {group}"))?;
@@ -213,6 +386,7 @@ impl Incident {
                 });
             }
         }
+        ensure!(pending.is_none());
         if let Some(j) = joint {
             let after = self.prove_joint(j).await?;
             let last = self.decisions[j.group]
@@ -236,7 +410,7 @@ impl Incident {
         load: Option<&AssignmentLoad>,
     ) -> Result<()> {
         let catalog = &platform.catalog;
-        self.batch(seeds, STAGES[0], None).await?;
+        self.batch(seeds, STAGES[0], None, None).await?;
         ensure!(
             platform.contexts.lock().unwrap().is_empty(),
             "lost the witness grace window"
@@ -252,7 +426,7 @@ impl Incident {
                 && status.context.boot() == &platform.boot
         );
         self.context = Some(status.context);
-        self.batch(seeds, STAGES[1], Some(first)).await?;
+        self.batch(seeds, STAGES[1], Some(first), None).await?;
         ensure!(survivors
             .iter()
             .all(|m| m.mode() == RaftDiscoveryMode::Active));
@@ -287,14 +461,10 @@ impl Incident {
             suspended(owner, cut.revision())?;
         }
         eprintln!("repair interrupted: {} listeners suspended with joint reservation retained and controller stopped", survivors.len());
-        if let Some(load) = load {
-            self.echoes = Box::pin(load.verify_processes()).await?;
-            eprintln!(
-                "repair interrupted: verified {} original service process echoes",
-                self.echoes
-            );
-        }
-        self.batch(seeds, STAGES[2], Some(first)).await?;
+        let pending = Box::pin(self.second_loss(first, &seeds[first.group], load)).await?;
+        self.batch(seeds, STAGES[2], Some(first), Some(pending))
+            .await?;
+        eprintln!("repair second loss: reconciled original command under both majorities");
         ensure!(catalog.read(TIMEOUT).await?.revision() == cut.revision());
 
         // No scheduling state or permits survive this restart. The next
@@ -307,11 +477,11 @@ impl Incident {
             first == recovered,
             "controller replaced an unresolved reservation"
         );
-        self.batch(seeds, STAGES[3], Some(recovered)).await?;
+        self.batch(seeds, STAGES[3], Some(recovered), None).await?;
         self.gate.released[first.group].store(true, Ordering::Release);
         let second = self.gate.held(running, Some(1 - first.group)).await?;
         ensure!(first.reservation != second.reservation);
-        self.batch(seeds, STAGES[4], Some(second)).await?;
+        self.batch(seeds, STAGES[4], Some(second), None).await?;
         self.gate.released[second.group].store(true, Ordering::Release);
         Ok(())
     }

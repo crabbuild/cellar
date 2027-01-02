@@ -12,8 +12,9 @@ Use --idle-reads-under 100 and --assignment-reads-per-thousand-under 50 to
 enforce fleet and application budgets independently after all windows.
 Use --rejoin to suspend all listeners before load and repair, then verify
 all surviving processes and both repaired groups through staged Foca rejoin.
-Use --interrupt-repair to suspend survivors in joint consensus and restart
-the controller with a pending movement. Both profiles verify signed rejoin.
+Use --interrupt-repair to suspend survivors in joint consensus, partition a
+second voter, restore both majorities and restart the controller with the
+same pending movement. Both profiles verify signed rejoin.
 """
 
 import argparse
@@ -292,7 +293,8 @@ def main():
     outage.add_argument("--rejoin", action="store_true",
                         help="suspend Foca before load, repair both groups, then resume all 999 survivors")
     outage.add_argument("--interrupt-repair", action="store_true",
-                        help="suspend Foca during joint consensus, restart the controller, replay writes and rejoin")
+                        help="suspend Foca during joint consensus, partition a second voter, restore quorum, "
+                             "restart the controller, replay writes and rejoin")
     parser.add_argument("--version-all", action="store_true",
                         help="retain versions for every storage path in one bucket")
     args = parser.parse_args()
