@@ -2,6 +2,8 @@
 
 import asyncio
 import copy
+import itertools
+import json
 from pathlib import Path
 import sys
 from types import SimpleNamespace
@@ -9,7 +11,9 @@ import unittest
 from unittest.mock import patch
 
 import discovery_evidence as evidence
+import discovery_managed as managed
 from discovery_local import Agent, run, together
+from discovery_relay import Relay
 
 
 def snapshot(epoch):
@@ -28,7 +32,7 @@ def trial(active):
     starts = [dict(node=f"node-{node}", pid=100+i, generation=f"g{i}", started_us=i)
               for i, node in enumerate([0, 1, 2, 1])]
     windows = {}
-    for name in evidence.WINDOWS:
+    for name in plan:
         requests = plan[name]["node-0"]
         ledger = {"node-1": [], "node-2": []}
         if name == "first":
@@ -39,22 +43,26 @@ def trial(active):
         if missing:
             calls = [dict(issued=requests[0], error="Unavailable", outcome="not_committed", us=1)]
         else:
-            ledger["node-1" if name in ("first", "replacement") else "node-2"] = requests.copy()
-            generation = {"first": "g1", "replacement": "g3"}.get(name, "g2")
+            ledger["node-1" if name in ("first", "hot", "stall", "replacement") else "node-2"] = requests.copy()
+            generation = {"first": "g1", "hot": "g1", "stall": "g1", "replacement": "g3"}.get(name, "g2")
             calls = [dict(issued=key, id=key, generation=generation,
-                          completed_us=10, us=2) for key in requests]
+                          sent_us=2, completed_us=10, us=2) for key in requests]
         before = {key: dict.fromkeys(evidence.COUNTERS, 0) for key in ["node-0", *ledger]}
         after = copy.deepcopy(before)
-        after["node-0"].update(get=3, directory_reads=len(requests), blocked=int(missing))
-        windows[name] = dict(calls={"node-0": calls}, receipts=ledger, before=before, after=after)
+        after["node-0"].update(get=5, directory_reads=2 * len(requests) if not missing else 1, blocked=int(missing))
+        windows[name] = dict(calls={"node-0": calls}, receipts=ledger, resume_us=6, before=before, after=after)
     barriers = {label: dict(wait_us=1, snapshot=snapshot(i if active and label != "disabled" else None))
                 for i, label in enumerate(evidence.BARRIERS, start=1)}
-    for name, label in zip(evidence.WINDOWS, (None, "initial", "initial", "disabled",
-                                             "resumed", "resumed", None, "replaced")):
+    for name, label in zip(plan, (None, "initial", "initial", "disabled",
+                                             "resumed", "resumed", "resumed", "resumed", None, "replaced")):
         if label:
             sessions = {node: row["session"] for node, row in barriers[label]["snapshot"].items()}
             windows[name].update(before_sessions=sessions, after_sessions=sessions.copy())
     return dict(schedule=plan, windows=windows, barriers=barriers, starts=starts, reaped=True,
+                clock=dict(samples=2, range_ns=0, gap_ns=1),
+                interruption=dict(issued="interrupt-after-entry", entries=["interrupt-after-entry"],
+                                  other_receipts={"node-2": []},
+                                  response=dict(error="Unavailable", outcome="unknown")),
                 killed=101, stopped=[100, 102, 103], crash_us=4, restore_us=3)
 
 
@@ -62,7 +70,7 @@ class DiscoveryEvidenceTests(unittest.TestCase):
     def setUp(self):
         self.active = trial(True)
         self.windows = self.active["windows"]
-        self.report = dict(config=dict(nodes=3, callers=1, calls=2, seed=607),
+        self.report = dict(config=dict(nodes=3, callers=1, calls=2, seed=607, store="sqlite", order=list(evidence.MODES)),
                            environment="local-loopback", machines=1, multi_machine_gate="open",
                            trials=dict(active=self.active, targeted=trial(False)))
 
@@ -73,8 +81,8 @@ class DiscoveryEvidenceTests(unittest.TestCase):
     def test_both_modes_account_for_expected_refusals_separately(self):
         summary = evidence.verify(self.report)
         for windows in summary.values():
-            self.assertEqual(windows["steady"]["reads_per_success"], 1.5)
-            self.assertEqual(windows["steady"]["caller_directory_reads_per_success"], 1)
+            self.assertEqual(windows["steady"]["reads_per_success"], 2.5)
+            self.assertEqual(windows["steady"]["caller_directory_reads_per_success"], 2)
             self.assertEqual(windows["steady"]["verified"], 2)
             self.assertEqual(windows["directory_off"]["refused"], 1)
             self.assertIsNone(windows["directory_off"]["reads_per_success"])
@@ -149,11 +157,113 @@ class DiscoveryEvidenceTests(unittest.TestCase):
             evidence.replay(self.report)
 
     def test_counter_rollback(self):
-        self.windows["steady"]["before"]["node-0"]["get"] = 4
+        self.windows["steady"]["before"]["node-0"]["get"] = 6
         self.reject("invalid counter")
 
 
+    def test_replayed_interrupted_call(self):
+        self.active["interruption"]["other_receipts"]["node-2"] = ["interrupt-after-entry"]
+        self.reject("lost reply")
+
+    def test_safe_refusal_after_handler_entry(self):
+        self.active["interruption"]["response"]["outcome"] = "not_committed"
+        self.reject("lost reply")
+
+    def test_missing_authority_confirmation(self):
+        self.windows["steady"]["after"]["node-0"]["directory_misses"] = 1
+        self.reject("missing authoritative checks")
+
+    def test_stall_must_overlap_call(self):
+        self.windows["stall"]["resume_us"] = 11
+        self.reject("stalled provider")
+
+    def test_time_jump(self):
+        self.active["clock"]["range_ns"] = 700_000_000
+        self.reject("Clock variation")
+
+    def versioned(self):
+        self.report["config"]["store"] = "rustfs"
+        for row in self.report["trials"].values():
+            row["provider"] = dict(directory_versions=3, directory_bytes=200, directory_reads=50)
+            row["versions"] = dict(versions=3, current_bytes=120, historical_bytes=80)
+            for window in row["windows"].values():
+                counts = window["after"]["node-0"]
+                window["provider"] = dict(directory_reads=counts["directory_reads"] - counts["blocked"])
+        evidence.verify(self.report)
+
+    def test_missing_historical_bytes(self):
+        self.versioned()
+        self.active["versions"]["historical_bytes"] = 0
+        self.reject("publication versions")
+
+    def test_missing_provider_read(self):
+        self.versioned()
+        self.windows["steady"]["provider"]["directory_reads"] -= 1
+        self.reject("unreconciled directory")
+
+    def test_single_caller_outage_is_isolated(self):
+        plan = evidence.schedule(607, 2, 4)["isolated"]
+        row = copy.deepcopy(self.windows["directory_off"])
+        row["calls"]["node-0"][0]["issued"] = "isolated-0-0"
+        row["calls"]["node-1"] = [dict(issued="isolated-1-0", id="isolated-1-0",
+                                        generation="g2", us=1)]
+        del row["receipts"]["node-1"]
+        row["receipts"]["node-2"] = ["isolated-1-0"]
+        row["after"]["node-1"].update(get=2, directory_reads=2)
+        results = evidence.check_window("isolated", plan, row, {"node-2": "g2"}, {"node-2"})
+        self.assertEqual((results["verified"], results["refused"]), (1, 1))
+        row["after"]["node-1"]["blocked"] = 1
+        with self.assertRaisesRegex(ValueError, "directory evidence"):
+            evidence.check_window("isolated", plan, row, {"node-2": "g2"}, {"node-2"})
+
+
+class ManagedTests(unittest.TestCase):
+    def test_exact_paired_matrix(self):
+        samples = []
+        for mode, path, count in itertools.product(("active", "targeted_only"),
+                                                   ("ExactConnect", "NamedConnect", "NamedRpc"),
+                                                   (1, 4, 3)):
+            row = dict(mode=mode, path=path, providers=count, scheduled=120, verified=120,
+                       callers=1, failed=0, shared_reads=True, hits=[120 // count] * count,
+                       p50_us=1, p95_us=2, p99_us=3, elapsed_us=120, get_head=1)
+            samples.append("named discovery " + json.dumps(row))
+        self.assertEqual(len(managed.measurements("\n".join(samples))), 18)
+        with self.assertRaisesRegex(ValueError, "incomplete"):
+            managed.measurements("\n".join(samples[:-1]))
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            managed.measurements("\n".join(samples + samples))
+
+
 class ProcessTests(unittest.IsolatedAsyncioTestCase):
+    async def test_relay_impairs_only_the_selected_inbound_stream(self):
+        async def echo(reader, writer):
+            try:
+                writer.write(await reader.read(100))
+                await writer.drain()
+            finally:
+                writer.close()
+
+        relay = Relay()
+        bind, public = map(int, (await relay.start()).split(","))
+        try:
+            async with await asyncio.start_server(echo, "127.0.0.1", bind):
+                for phase in ("delay", "drop", "heal"):
+                    await relay.phase(phase, False)
+                    reader, writer = await asyncio.open_connection("127.0.0.1", public)
+                    try:
+                        writer.write(b"opaque")
+                        try:
+                            data = await asyncio.wait_for(reader.read(100), 2)
+                        except ConnectionResetError:
+                            data = b""
+                        self.assertEqual(data, b"" if phase == "drop" else b"opaque")
+                    finally:
+                        writer.close()
+                    await asyncio.wait_for(relay.phase(phase, True), 1)
+        finally:
+            await relay.close()
+        self.assertFalse(relay.tasks)
+
     async def run_incomplete(self, interrupt):
         # Use a real subprocess and pipe, without requiring the Rust binary.
         create = asyncio.create_subprocess_exec

@@ -44,6 +44,11 @@ impl InventoryServiceHandler for Inventory {
     ) -> rpc::HandlerFuture<ReserveResponse> {
         Box::pin(async move {
             self.requests.lock().push(request.request_id.clone());
+            // The controller observes entry, then kills this process before
+            // the reply. The caller must surface an unknown outcome.
+            if request.request_id == "interrupt-after-entry" {
+                return std::future::pending().await;
+            }
             Ok(ReserveResponse {
                 request_id: request.request_id,
                 instance: self.generation.clone(),
@@ -150,9 +155,9 @@ async fn run(
     slot: usize,
     active: bool,
     identity: identity::Identity,
+    mut bucket: Bucket,
 ) -> Result<()> {
     let core = node_fixture::Executor::new("discovery-agent")?;
-    let mut bucket = Bucket::open_dev(&root.join("fleet.sqlite"))?;
     let meter = store::Meter::install(&mut bucket);
     let name = format!("node-{}", if slot == count { callers } else { slot });
     let (mut config, mut services) = node_fixture::inputs(
@@ -266,6 +271,7 @@ async fn main() -> Result<()> {
             slot,
             args[1] == "active",
             identity,
+            store::open(root)?,
         )))
         .await;
     domain.shutdown().await;

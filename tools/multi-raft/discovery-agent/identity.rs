@@ -57,10 +57,23 @@ pub(super) fn load(root: &Path, count: usize, callers: usize, slot: usize) -> Re
     let peers = grants
         .map(|index| Ok(Sha256::digest(read(format!("service-{index}.der"))?).into()))
         .collect::<Result<_>>()?;
-    let address = std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?;
+    let (bind, advertise) = match std::env::var("DISCOVERY_LOCAL_RELAY") {
+        Ok(ports) => {
+            let (backend, relay) = ports.split_once(',').context("invalid relay")?;
+            let local = |port: &str| -> Result<std::net::SocketAddr> {
+                Ok(([127, 0, 0, 1], port.parse::<u16>()?).into())
+            };
+            (local(backend)?, local(relay)?)
+        }
+        Err(std::env::VarError::NotPresent) => {
+            let address = std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?;
+            (address, address)
+        }
+        Err(error) => return Err(error.into()),
+    };
     let options = cellule::raft::hosting::RaftFocaOptions::new(
-        address,
-        address,
+        bind,
+        advertise,
         vec![cert("gossip.ca".into())?],
         vec![cert(format!("gossip-{slot}.der"))?],
         key("gossip")?,

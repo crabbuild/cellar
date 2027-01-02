@@ -7,12 +7,14 @@ import math
 import random
 import re
 
+import trial_clock
+
 
 MODES = ("active", "targeted")
-WINDOWS = ("first", "steady", "drained", "gossip_off", "directory_off",
-           "restored", "crashed", "replacement")
+WINDOWS = ("first", "steady", "drained", "gossip_off", "isolated", "directory_off",
+           "restored", "hot", "stall", "crashed", "replacement")
 BARRIERS = ("initial", "disabled", "resumed", "replaced")
-COUNTERS = ("get", "head", "put", "directory_reads", "blocked", "read_range_bytes", "put_payload_bytes")
+COUNTERS = ("get", "head", "put", "directory_reads", "directory_misses", "lease_reads", "blocked", "read_range_bytes", "put_payload_bytes")
 
 
 def require(condition, message):
@@ -20,12 +22,15 @@ def require(condition, message):
         raise ValueError(message)
 
 
-def schedule(seed, callers, calls):
+def schedule(seed, callers, calls, network=False):
     """Make the request inventory before attempting any joins."""
     rng = random.Random(seed)
     plan = {}
-    for name in WINDOWS:
-        size = 1 if name in ("first", "directory_off") else calls
+    windows = WINDOWS[:2] + ("delay", "drop", "heal") + WINDOWS[2:] if network else WINDOWS
+    for name in windows:
+        if name == "isolated" and callers == 1:
+            continue
+        size = 1 if name in ("first", "isolated", "directory_off", "stall") else calls
         order = list(range(callers))
         rng.shuffle(order)
         plan[name] = {f"node-{i}": [f"{name}-{i}-{j}" for j in range(size)]
@@ -70,17 +75,24 @@ def check_window(name, plan, window, providers, live):
     require(set(receipts) == set(live), f"{name} missing provider ledger")
     accepted = {node: [] for node in live}
     by_generation = {generation: node for node, generation in providers.items()}
-    times = []
+    times, refused = [], []
+    def blocked_caller(caller):
+        return name == "directory_off" or (name == "isolated" and caller == "node-0")
+
     for caller, ids in plan.items():
         rows = calls[caller]
         require([row["issued"] for row in rows] == ids, f"{name} schedule mismatch")
         for row in rows:
-            times.append(row["us"])
-            if name == "directory_off":
+            if blocked_caller(caller):
+                refused.append(row["us"])
                 require(row.get("error") == "Unavailable" and row.get("outcome") == "not_committed"
                         and "generation" not in row and "id" not in row,
                         "authority outage did not refuse before dispatch")
                 continue
+            if name == "stall":
+                require(row["sent_us"] < window["resume_us"] <= row["completed_us"],
+                        "stalled provider did not span request")
+            times.append(row["us"])
             node = by_generation.get(row.get("generation"))
             require(node in accepted and row.get("id") == row["issued"] and "error" not in row,
                     f"{name} wrong identity, response or outcome")
@@ -90,7 +102,7 @@ def check_window(name, plan, window, providers, live):
     before, after = window["before"], window["after"]
     require(set(before) == set(after) == set(plan) | live, f"{name} incomplete counters")
     counters = Counter()
-    caller_reads = 0
+    caller_reads = misses = 0
     for node in before:
         for op in COUNTERS:
             initial, final = before[node][op], after[node][op]
@@ -100,18 +112,23 @@ def check_window(name, plan, window, providers, live):
         if node in plan:
             reads = after[node]["directory_reads"] - before[node]["directory_reads"]
             blocked = after[node]["blocked"] - before[node]["blocked"]
-            require(reads > 0 and (blocked == reads if name == "directory_off" else blocked == 0),
+            missing = after[node]["directory_misses"] - before[node]["directory_misses"]
+            require(0 <= missing <= reads and reads > 0
+                    and (blocked == reads if blocked_caller(node) else blocked == 0),
                     f"{name} missing directory evidence for {node}")
-            caller_reads += reads
-    failed = name == "directory_off"
-    require(counters["get"] > 0 and
-            (counters["blocked"] >= len(times) if failed else counters["blocked"] == 0),
-            f"{name} missing directory evidence")
+            if not blocked_caller(node):
+                require(reads - missing >= 2 * len(plan[node]), "missing authoritative checks")
+                caller_reads += reads
+                misses += missing
+    require(counters["get"] > 0 and (counters["blocked"] >= len(refused)
+            if refused else counters["blocked"] == 0), f"{name} missing directory evidence")
     reads = counters["get"] + counters["head"]
-    return dict(scheduled=len(times), verified=0 if failed else len(times),
-                reads_per_success=None if failed else reads / len(times),
-                caller_directory_reads_per_success=None if failed else caller_reads / len(times),
-                refused=len(times) if failed else 0, latency_us=latency(times),
+    return dict(scheduled=len(times) + len(refused), verified=len(times),
+                reads_per_success=reads / len(times) if times else None,
+                caller_directory_reads_per_success=caller_reads / len(times) if times else None,
+                caller_directory_misses=misses,
+                refused=len(refused), latency_us=latency(times) if times else None,
+                refusal_us=latency(refused) if refused else None,
                 handler_hits={node: len(ids) for node, ids in accepted.items()},
                 adapter_attempts=counters)
 
@@ -121,6 +138,7 @@ def verify_trial(config, mode, trial):
     names = [f"node-{i}" for i in range(count)]
     victim = names[callers]
     require(trial["reaped"] is True, "unreaped participants")
+    trial_clock.verify(trial["clock"])
     agents = trial["starts"]
     require([a["node"] for a in agents] == names + [victim], "incomplete starter inventory")
     require(len({a["pid"] for a in agents[:-1]}) == count
@@ -131,7 +149,13 @@ def verify_trial(config, mode, trial):
     require(sorted(trial["stopped"]) == sorted(a["pid"] for i, a in enumerate(agents) if i != callers),
             "missing shutdown confirmation")
     barriers = trial["barriers"]
-    require(list(barriers) == list(BARRIERS), "missing convergence barrier")
+    network = config.get("network", False)
+    labels = ("initial", "healed", *BARRIERS[1:]) if network else BARRIERS
+    if network:
+        for field in ("delayed", "dropped", "reply_bytes"):
+            value = trial["relay"].get(field, 0)
+            require(value > 0 if mode == "active" else value == 0, "unobserved relay phase")
+    require(list(barriers) == list(labels), "missing convergence barrier")
     for label, entry in barriers.items():
         require(0 <= entry["wait_us"] <= 45_000_000, f"{label} convergence deadline exceeded")
         require(converged(entry["snapshot"], names, mode == "active" and label != "disabled"),
@@ -140,16 +164,31 @@ def verify_trial(config, mode, trial):
         old, resumed, new = [barriers[label]["snapshot"] for label in ("initial", "resumed", "replaced")]
         require(all(old[n]["session"] != resumed[n]["session"] for n in names)
                 and resumed[victim]["session"] != new[victim]["session"], "stale discovery session")
-    plan = schedule(config["seed"], callers, config["calls"])
-    require(list(trial["windows"]) == list(WINDOWS), "incomplete fault schedule")
+    plan = schedule(config["seed"], callers, config["calls"], network)
+    require(list(trial["windows"]) == list(plan), "incomplete fault schedule")
     require(trial["schedule"] == plan, "plan drift")
     summary = {}
     original = {a["node"]: a["generation"] for a in agents[callers:-1]}
+    interruption = trial["interruption"]
+    response = interruption["response"]
+    require(interruption["issued"] == "interrupt-after-entry"
+            and interruption["entries"] == [interruption["issued"]]
+            and interruption["other_receipts"] == {node: [] for node in original if node != victim}
+            and response.get("outcome") == "unknown" and response.get("error") == "Unavailable"
+            and "id" not in response and "generation" not in response,
+            "lost reply was replayed or classified as safe")
+    if config["store"] == "rustfs":
+        counts, versions = trial["provider"], trial["versions"]
+        require(counts["directory_versions"] == versions["versions"] > 0
+                and counts["directory_bytes"] == versions["current_bytes"] + versions["historical_bytes"] > 0,
+                "unreconciled publication versions")
     for name, window in trial["windows"].items():
         live = set(original)
         eligible = original.copy()
         if name == "first":
             live = {victim}
+            eligible = {victim: original[victim]}
+        if name in ("hot", "stall"):
             eligible = {victim: original[victim]}
         if name in ("drained", "crashed"):
             del eligible[victim]
@@ -158,14 +197,25 @@ def verify_trial(config, mode, trial):
         if name == "replacement":
             eligible = {victim: agents[-1]["generation"]}
         # A successful RPC alone cannot distinguish active membership from fallback.
-        label = {"steady": "initial", "drained": "initial", "gossip_off": "disabled",
-                 "directory_off": "resumed", "restored": "resumed",
+        label = {"steady": "initial", "drained": "healed" if network else "initial",
+                 "delay": "initial", "drop": "initial", "heal": "initial", "gossip_off": "disabled",
+                 "isolated": "resumed", "directory_off": "resumed", "restored": "resumed", "hot": "resumed", "stall": "resumed",
                  "replacement": "replaced"}.get(name)
         if label:
             expected = {node: row["session"] for node, row in barriers[label]["snapshot"].items()}
             require(window["before_sessions"] == window["after_sessions"] == expected,
                     f"{name} discovery session changed during measurement")
         summary[name] = check_window(name, plan[name], window, eligible, live)
+
+    if config["store"] == "rustfs":
+        for name, row in summary.items():
+            meter = trial["windows"][name]["provider"]
+            attempts = row["adapter_attempts"]
+            require(meter.get("directory_reads", 0) == attempts["directory_reads"] - attempts["blocked"],
+                    f"{name} unreconciled directory requests")
+        observed = sum(w["adapter_attempts"]["directory_reads"] - w["adapter_attempts"]["blocked"]
+                       for w in summary.values())
+        require(counts["directory_reads"] >= observed > 0, "provider missed directory traffic")
 
     def first_success(phase, since):
         elapsed = min(rows[0]["completed_us"] for rows in trial["windows"][phase]["calls"].values()) - since
@@ -186,6 +236,8 @@ def verify(report):
     require(report["environment"] == "local-loopback" and report["machines"] == 1
             and report["multi_machine_gate"] == "open", "local runs cannot qualify multiple machines")
     require(set(report["trials"]) == set(MODES), "missing paired trial")
+    require(config["store"] in ("rustfs", "sqlite") and list(report["trials"]) == config["order"],
+            "invalid store or mode order")
     return {mode: verify_trial(config, mode, report["trials"][mode]) for mode in MODES}
 
 

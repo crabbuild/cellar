@@ -3,13 +3,39 @@
 //! Local adapter attempts, including background work. Do not extrapolate
 //! provider charges from these counts. Only the application directory can
 //! be made unavailable, leaving node lease renewal independent of the drill.
-use cellule::bucket::Bucket;
+use cellule::bucket::{Bucket, StaticCredentials};
 use futures_util::stream::BoxStream;
 use object_store::{path::Path, *};
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
     Arc,
 };
+
+pub(super) fn open(root: &std::path::Path) -> anyhow::Result<Bucket> {
+    let Some(port) = std::env::var_os("DISCOVERY_LOCAL_PORT") else {
+        return Bucket::open_dev(&root.join("fleet.sqlite"));
+    };
+    let port: std::num::NonZeroU16 = port.to_string_lossy().parse()?;
+    let bucket = std::env::var("DISCOVERY_LOCAL_BUCKET")?;
+    anyhow::ensure!(
+        bucket.starts_with("discovery-local-")
+            && bucket
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-'),
+        "expected disposable bucket"
+    );
+    Bucket::open(
+        &format!("s3://{bucket}"),
+        Some(&format!("http://127.0.0.1:{port}")),
+        "us-east-1",
+        Some(StaticCredentials {
+            access_key_id: std::env::var("DISCOVERY_LOCAL_ACCESS")?,
+            secret_access_key: std::env::var("DISCOVERY_LOCAL_SECRET")?,
+            session_token: None,
+        }),
+        None,
+    )
+}
 
 #[derive(Debug, Default)]
 pub(super) struct Meter {
@@ -18,6 +44,8 @@ pub(super) struct Meter {
     heads: AtomicU64,
     writes: AtomicU64,
     directory_reads: AtomicU64,
+    directory_misses: AtomicU64,
+    lease_reads: AtomicU64,
     rejected: AtomicU64,
     read_bytes: AtomicU64,
     write_bytes: AtomicU64,
@@ -42,6 +70,8 @@ impl Meter {
     pub(super) fn snapshot(&self) -> serde_json::Value {
         serde_json::json!({
             "directory_reads": self.directory_reads.load(Relaxed),
+            "directory_misses": self.directory_misses.load(Relaxed),
+            "lease_reads": self.lease_reads.load(Relaxed),
             "read_range_bytes":self.read_bytes.load(Relaxed),
             "put_payload_bytes":self.write_bytes.load(Relaxed),
             "get":self.reads.load(Relaxed), "head":self.heads.load(Relaxed),
@@ -84,7 +114,8 @@ impl ObjectStore for Store {
             &self.meter.reads
         };
         counter.fetch_add(1, Relaxed);
-        if path.as_ref().starts_with("fleet/services-v1/") {
+        let directory = path.as_ref().starts_with("fleet/services-v1/");
+        if directory {
             self.meter.directory_reads.fetch_add(1, Relaxed);
             if self.meter.unavailable.load(Relaxed) {
                 self.meter.rejected.fetch_add(1, Relaxed);
@@ -93,9 +124,15 @@ impl ObjectStore for Store {
                     source: "service directory unavailable".into(),
                 });
             }
+        } else if path.as_ref().starts_with("nodes/") {
+            self.meter.lease_reads.fetch_add(1, Relaxed);
         }
         let head = options.head;
-        let result = self.inner.get_opts(path, options).await?;
+        let result = self.inner.get_opts(path, options).await;
+        if directory && matches!(result, Err(Error::NotFound { .. })) {
+            self.meter.directory_misses.fetch_add(1, Relaxed);
+        }
+        let result = result?;
         if !head {
             self.meter
                 .read_bytes
