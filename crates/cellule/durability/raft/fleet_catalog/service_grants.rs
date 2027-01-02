@@ -14,7 +14,7 @@ use cellule_logic::{
 const KEY: &str = "service-read-grants/open";
 const OPEN: &[u8] = b"open";
 const CLOSED: &[u8] = b"closed";
-const READ_MS: u64 = 2_000;
+pub(super) const READ_MS: u64 = 2_000;
 const REFRESH_MS: u64 = 250;
 
 // Cover both extremes of the existing participant clock bound, including
@@ -190,7 +190,10 @@ impl FleetCatalog {
             .transpose()
     }
 
-    async fn service_grant(&self, generation: u64) -> Result<Option<(FleetSnapshot, Sample)>> {
+    pub(super) async fn service_grant(
+        &self,
+        generation: u64,
+    ) -> Result<Option<(FleetSnapshot, Sample)>> {
         let inner = &self.inner;
         let mut cached = inner.heartbeat_io.grants.0.lock().await;
         // One bounded refresh per catalog family. Keep no Arc back to Inner.
@@ -226,6 +229,33 @@ impl FleetCatalog {
         Ok(open.then_some((cut, start)))
     }
 
+    pub(super) async fn granted_batch_status(
+        &self,
+        cut: &FleetSnapshot,
+        start: Sample,
+        endpoint: FleetServiceEndpoint,
+        batch: service_batches::Grant,
+    ) -> Result<FleetServiceStatus> {
+        let (proof, observed) = self.granted_receipt(&endpoint, batch).await?;
+        let mut status =
+            FleetServiceStatus::from_receipt(endpoint, proof, observed, (&cut.head).into())?;
+        let now = sample();
+        let mono = start
+            .mono
+            .checked_add(READ_MS)
+            .ok_or(FleetCatalogError::Limit)?;
+        let wall = start
+            .wall
+            .checked_add(READ_MS)
+            .ok_or(FleetCatalogError::Limit)?;
+        if now.mono >= mono || now.wall >= wall || now.wall < start.wall || now.mono < start.mono {
+            return Err(FleetCatalogError::Unconfirmed);
+        }
+        status.deadline = status.deadline.map(|end| end.min(mono));
+        status.wall_end = status.wall_end.min(wall);
+        Ok(status)
+    }
+
     pub(crate) async fn granted_service_status(
         &self,
         node: NodeId,
@@ -240,31 +270,9 @@ impl FleetCatalog {
                         return Ok(None);
                     };
                     if let Some(batch) = endpoint.batch {
-                        let (proof, observed) = self.granted_receipt(&endpoint, batch).await?;
-                        let mut status = FleetServiceStatus::from_receipt(
-                            endpoint,
-                            proof,
-                            observed,
-                            (&cut.head).into(),
-                        )?;
-                        let now = sample();
-                        let mono = start
-                            .mono
-                            .checked_add(READ_MS)
-                            .ok_or(FleetCatalogError::Limit)?;
-                        let wall = start
-                            .wall
-                            .checked_add(READ_MS)
-                            .ok_or(FleetCatalogError::Limit)?;
-                        if now.mono >= mono
-                            || now.wall >= wall
-                            || now.wall < start.wall
-                            || now.mono < start.mono
-                        {
-                            return Err(FleetCatalogError::Unconfirmed);
-                        }
-                        status.deadline = status.deadline.map(|end| end.min(mono));
-                        status.wall_end = status.wall_end.min(wall);
+                        let status = self
+                            .granted_batch_status(&cut, start, endpoint, batch)
+                            .await?;
                         return Ok(Some(status));
                     }
                 }

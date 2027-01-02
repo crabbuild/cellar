@@ -124,6 +124,35 @@ async fn bounded_selection_rotates_large_names_and_forgets_replaced_boots() -> a
                     .map(candidate)
                     .collect::<Result<Vec<_>>>()?;
                 assert_eq!(reference.len(), size);
+                // The remote reader sends a page once. Each caller must
+                // preserve its own first choice and seven backups at wrap.
+                let mut remote = ServiceSelection::default();
+                let mut local = ServiceSelection::default();
+                for ordinal in 0..size {
+                    let first = remote.select(&catalog, hash, size as u32).await?;
+                    let choices = match local.next_choices() {
+                        Some(current) => current,
+                        None => {
+                            let page = service_relay::Page {
+                                revision: 1,
+                                index: [1; 32],
+                                root: hash,
+                                members: remote
+                                    .page
+                                    .iter()
+                                    .map(|(n, b)| (n.bytes(), b.bytes()))
+                                    .collect(),
+                                remaining: remote.remaining + 1,
+                                complete: remote.complete,
+                            };
+                            local.install_relay_page(page, 1, 1)?.1
+                        }
+                    };
+                    assert_eq!(
+                        choices, first,
+                        "relay cursor at ordinal {ordinal} of {size}"
+                    );
+                }
                 // A standalone seek key need not be an enrolled node. Every
                 // first choice must still belong to the verified index.
                 let mut external = ServiceSelection {

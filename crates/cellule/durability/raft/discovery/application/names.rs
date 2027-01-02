@@ -375,8 +375,20 @@ impl FleetNamedService {
         let mut hint = crate::bucket::CatalogPurpose::ClientResolve
             .during(async {
                 let mut cursor = self.cursor.lock().await;
-                cursor
+                let hint = cursor
                     .hint(&self.catalog, generation, remaining()?)
+                    .await
+                    .map_err(Error::from)?;
+                if hint.is_some() {
+                    return Ok::<_, Error>(hint);
+                }
+                cursor
+                    .relay_hint(
+                        &self.catalog,
+                        self.name.digest,
+                        observer.map(|b| b.node),
+                        generation,
+                    )
                     .await
                     .map_err(Error::from)
             })

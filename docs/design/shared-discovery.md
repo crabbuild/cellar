@@ -151,7 +151,7 @@ The single-process [mixed benchmark](../../tools/multi-raft/full_fleet.py) runs 
 Qualify [1,000 storage hosts](multi-raft/fleet-scale.md#scope-and-sizing) separately. Check idle and loaded reads with
 `--idle-reads-under 100 --assignment-reads-per-thousand-under 50`. Use `--production-archive` for the default 10-second interval instead of 100 ms.
 
-[Granted reads](discovery-contracts.md) share one catalog family and execution domain. Use [`--reader-domains 100`](../../tools/multi-raft/full_fleet.py) for separate callers with a shared provider catalog. At continuous demand, 100 readers refreshing pin, head and gate every 1.75 seconds cost about 171 GETs/s before page or heartbeat reads. This alone exceeds 50 reads per 1,000 assignments at 1,000/s.
+[Granted reads](discovery-contracts.md) share one catalog family and execution domain. At continuous demand, 100 readers refreshing pin, head and gate every 1.75 seconds cost about 171 GETs/s before page or heartbeat reads. Compare [`--reader-domains 100`](../../tools/multi-raft/full_fleet.py) with and without a [trusted service read relay](multi-raft/service-read-relay.md).
 
 | Source of S3 requests | Nominal requests per second before retries | What can change |
 | --- | ---: | --- |

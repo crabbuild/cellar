@@ -132,7 +132,9 @@ impl Reads {
                     // A hot endpoint already has a cohort. Issue its fresh
                     // check now. Only singletons collect across endpoints.
                     if reader.service_read_status().mode == FleetServiceReadMode::Granted {
-                        reader.granted_service_status(node, LIMIT, generation).await
+                        reader
+                            .granted_application_status(node, LIMIT, generation, phase.purpose())
+                            .await
                     } else if grouped {
                         reader.grouped_service_status(node, LIMIT).await
                     } else {

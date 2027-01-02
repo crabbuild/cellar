@@ -17,6 +17,9 @@ use std::{
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+#[path = "raft_service_relay.rs"]
+mod relay;
+
 pub(super) fn credentials(ca: &CertifiedIssuer<'_, KeyPair>) -> Result<FleetServiceCredentials> {
     let key = KeyPair::generate()?;
     let leaf = CertificateParams::new(vec!["localhost".into()])?.signed_by(&key, ca)?;
@@ -1555,12 +1558,12 @@ async fn rustfs_bounded_grants_reject_a_dial_across_independent_revocation() -> 
     ensure!(dial.await?.is_err());
     ensure!(live.resolver.connect(TIMEOUT).await.is_err());
     ensure!(live.calls.load(Ordering::Acquire) == 2);
-    ensure!(live
-        .task
-        .await?
-        .unwrap_err()
-        .to_string()
-        .contains("superseded or revoked"));
+    let error = live.task.await?.unwrap_err();
+    ensure!(
+        error.to_string().contains("superseded or revoked"),
+        "unexpected listener exit after revocation: {error:#}"
+    );
+    ensure!(admin.resolve_service(node, TIMEOUT).await?.is_none());
     f.close().await;
     Ok(())
 }

@@ -151,7 +151,7 @@ pub enum FleetServiceAvailability {
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct ServiceAuthority {
     pub(super) denials: Option<[u8; 32]>,
-    names: Option<[u8; 32]>,
+    pub(super) names: Option<[u8; 32]>,
 }
 
 impl From<&Head> for ServiceAuthority {

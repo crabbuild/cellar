@@ -103,6 +103,7 @@ Keep lease and storage safety readers independent of application traffic.
 - An open gate protects authority for two seconds from read start. A carried pulse needs the identical signed original, version and clock samples. Failed refreshes refuse admission.
 - Before changing a binding, denial, issuer policy or grant, close the gate by CAS and drain for 3,001 ms including clock uncertainty. Budget for this delay on every retry. Keep gate objects with the catalog.
 - A closed gate restores fresh reads after outstanding grants expire. Reconcile uncertain writes before rearming. Use `Direct` to bypass grants immediately on a reader.
+- An explicitly trusted [read relay](multi-raft/service-read-relay.md) may verify signed batches for client resolve and confirm. Preserve the earlier wall expiry and charge the full round trip. Providers still verify admission independently.
 
 Batch only service heartbeats. The current
 [per-node path](../../crates/cellule/durability/raft/fleet_catalog/service_availability.rs)

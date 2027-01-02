@@ -22,7 +22,8 @@ use crate::discovery::{runtime as service, seeds, tls, Peer, Roster};
 pub use application::{
     FleetNamedService, FleetServiceApplication, FleetServiceConnection,
     FleetServiceCredentialSource, FleetServiceCredentials, FleetServiceDialError,
-    FleetServiceInstances, FleetServiceName, FleetServiceResolver, FleetServiceWatch,
+    FleetServiceInstances, FleetServiceName, FleetServiceRelayTraffic, FleetServiceResolver,
+    FleetServiceWatch,
 };
 mod enrollment;
 pub use enrollment::{
