@@ -6,6 +6,8 @@ Build the optimized library test binary using the discovery-scale workflow
 profile and cargo test --locked -p cellule --lib --no-run. Pass its executable
 as --binary. Use a new --output directory outside the repository for each run.
 HTTP counts include background requests, misses and conditional failures.
+Reconcile retained versions with acknowledged PUTs and their payload bytes.
+Reject unresolved writes. A clean CAS rejection costs a request and stores no version.
 Each serial admission ends at its first verified application response. At
 --rate 1000, 100 callers send hot bursts of 20 or evenly spaced uniform calls.
 Use --storage-processes 4 for one child per storage host on the local kernel.
@@ -189,6 +191,27 @@ def verify(output, rate, production_archive=False, storage_processes=0):
     return rows
 
 
+def verify_heartbeat_inventory(history, attempts):
+    # The shutdown snapshot follows all publisher and writer tasks. Require
+    # every attempt to be either acknowledged or a definitive CAS rejection.
+    # A lost response, cancellation or in-flight PUT cannot explain a gap.
+    keys = ("puts", "conditional_puts", "confirmed_puts", "conflicts",
+            "attempted_write_bytes", "confirmed_write_bytes")
+    if any(type(attempts.get(k)) is not int or attempts[k] < 0 for k in keys):
+        raise ValueError("Missing or invalid heartbeat PUT accounting")
+    rejected = attempts["conflicts"]
+    excluded = attempts["attempted_write_bytes"] - attempts["confirmed_write_bytes"]
+    if (attempts["puts"] != attempts["conditional_puts"]
+            or attempts["confirmed_puts"] + rejected != attempts["puts"]
+            or not rejected <= excluded <= rejected * 64 * 1024):
+        raise ValueError("Unresolved heartbeat PUTs or payload bytes")
+    if (history["objects"] != 32 or history["min_versions"] < 2
+            or history["versions"] != attempts["confirmed_puts"]
+            or history["current_bytes"] + history["historical_bytes"] != attempts["confirmed_write_bytes"]):
+        raise ValueError("Provider heartbeat versions differ from acknowledged writes")
+    return {k: attempts[k] for k in keys}
+
+
 def check_assignment_budget(rows, limit):
     for row in rows:
         if row["window"] in ("hot", "uniform"):
@@ -270,15 +293,11 @@ def run(binary, out, rate, work, version_all=False, production_archive=False, st
         base = prefix + "/full-fleet/materialized/tenant/hosts/raft/" + "01" * 16 + "/fleet/"
         history = store_probe.version_inventory(endpoint, history_bucket, access, secret, base + "availability-batches/")
         [traffic] = [json.loads(s[len(CLOSED):]) for s in trace.splitlines() if s.startswith(CLOSED)]
-        attempts = traffic["batches"]
-        if (history["objects"] != 32 or history["min_versions"] < 2
-                or history["versions"] != attempts["conditional_puts"]
-                or history["current_bytes"] + history["historical_bytes"] != attempts["attempted_write_bytes"]):
-            raise ValueError("Provider heartbeat versions differ from the client counters")
+        writes = verify_heartbeat_inventory(history, traffic["batches"])
         with binary.open("rb") as test:
             digest = hashlib.file_digest(test, "sha256").hexdigest()
         report = dict(binary_sha256=digest, version_all=version_all, backend=subprocess.check_output(
-            ["rustfs", "--version"], text=True).splitlines()[0], checks=checks, history=history,
+            ["rustfs", "--version"], text=True).splitlines()[0], checks=checks, history=history, heartbeat_writes=writes,
             clock=clock, seconds=elapsed, registration=joins, samples=rows)
         if storage_processes:
             report["processes"] = verify_storage(trace, rows, storage_processes)

@@ -21,6 +21,11 @@ pub struct ObjectTraffic {
     pub failures: u64,
     pub cancelled: u64,
     pub attempted_write_bytes: u64,
+    /// PUTs acknowledged by the adapter, excluding clean CAS rejections.
+    /// An ambiguous failure is neither an acknowledgement nor a rejection.
+    pub confirmed_puts: u64,
+    /// Payload bytes in acknowledged PUTs, excluding transport framing.
+    pub confirmed_write_bytes: u64,
     pub read_bytes: u64,
     pub elapsed_us: u64,
     pub slowest_us: u64,
@@ -146,6 +151,7 @@ pub(super) struct Attempt<'a> {
     done: bool,
     failed: bool,
     conflict: bool,
+    put_size: Option<u64>,
     bytes: u64,
 }
 
@@ -188,6 +194,10 @@ impl<'a> Attempt<'a> {
             done: false,
             failed: false,
             conflict: false,
+            put_size: match op {
+                Operation::Put(size, _) => Some(size as u64),
+                _ => None,
+            },
             bytes: 0,
         }
     }
@@ -218,6 +228,13 @@ impl Drop for Attempt<'_> {
             row.cancelled += u64::from(!self.done);
             row.failures += u64::from(self.failed);
             row.conflicts += u64::from(self.conflict);
+            if let Some(size) = self
+                .put_size
+                .filter(|_| self.done && !self.failed && !self.conflict)
+            {
+                row.confirmed_puts += 1;
+                row.confirmed_write_bytes = row.confirmed_write_bytes.saturating_add(size);
+            }
             row.read_bytes = row.read_bytes.saturating_add(self.bytes);
             row.elapsed_us = row.elapsed_us.saturating_add(elapsed);
             row.slowest_us = row.slowest_us.max(elapsed);
@@ -262,6 +279,10 @@ fn meters_distinguish_contention_from_failure_and_cancellation() {
         (1, 1, 0)
     );
     assert_eq!(individual.attempted_write_bytes, 35);
+    assert_eq!(
+        (individual.confirmed_puts, individual.confirmed_write_bytes),
+        (0, 0)
+    );
     let batch = totals.batches;
     assert_eq!((batch.heads, batch.historical_heads), (2, 1));
     assert_eq!(
@@ -270,6 +291,38 @@ fn meters_distinguish_contention_from_failure_and_cancellation() {
     );
     assert_eq!((batch.failures, batch.cancelled), (1, 0));
     assert_eq!((totals.authority.gets, totals.authority.cancelled), (1, 1));
+}
+
+#[test]
+fn acknowledged_puts_exclude_conflicts_ambiguous_and_cancelled_attempts() {
+    let meter = Meter {
+        now: Box::new(|| Some(10)),
+        totals: Mutex::default(),
+    };
+    let submit = |size| {
+        Attempt::new(
+            Some(&meter),
+            "root/fleet/availability-batches/shard",
+            Operation::Put(size, true),
+        )
+    };
+    submit(10).finish(&Ok(()));
+    {
+        let mut rejected = submit(20);
+        rejected.conflict();
+        rejected.finish(&Ok(()));
+    }
+    submit(30).finish(&Err::<(), _>(anyhow::anyhow!("lost reply")));
+    drop(submit(40));
+    let totals = meter.snapshot();
+    for row in [totals.batches, totals.activity.other] {
+        assert_eq!(
+            (row.puts, row.conditional_puts, row.attempted_write_bytes),
+            (4, 4, 100)
+        );
+        assert_eq!((row.conflicts, row.failures, row.cancelled), (1, 1, 1));
+        assert_eq!((row.confirmed_puts, row.confirmed_write_bytes), (1, 10));
+    }
 }
 
 #[test]

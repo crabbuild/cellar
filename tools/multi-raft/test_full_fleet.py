@@ -26,6 +26,30 @@ class FleetTraffic(unittest.TestCase):
                           lease=dict(PUT=30, HEAD=30), ordinary=dict(LIST=30)),
             read_detail={}, statuses={"200": 1812}, pending=0, cancelled=0))
 
+    def test_versions_exclude_only_proven_cas_rejections(self):
+        inventory = dict(objects=32, min_versions=2, versions=64, current_bytes=1024, historical_bytes=2048)
+        writes = dict(puts=64, conditional_puts=64, confirmed_puts=64, conflicts=0,
+                      attempted_write_bytes=3072, confirmed_write_bytes=3072)
+        verify = full_fleet.verify_heartbeat_inventory
+        self.assertEqual(verify(inventory, writes), writes)
+        with self.assertRaises(ValueError):
+            verify(inventory, dict(writes, attempted_write_bytes=3073))
+        writes.update(puts=65, conditional_puts=65, conflicts=1, attempted_write_bytes=3100)
+        self.assertEqual(verify(inventory, writes), writes)
+        for key, value in (("objects", 31), ("min_versions", 1), ("versions", 63),
+                           ("versions", 65), ("current_bytes", 1052), ("historical_bytes", 2047)):
+            with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                verify(dict(inventory, **{key: value}), writes)
+        for key, value in (("confirmed_puts", None), ("conflicts", True), ("conflicts", 0),
+                           ("conditional_puts", 64), ("attempted_write_bytes", 3072),
+                           ("attempted_write_bytes", 100000), ("confirmed_write_bytes", 3000)):
+            with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                verify(inventory, dict(writes, **{key: value}))
+        # Even if storage committed all confirmed writes, an additional
+        # ambiguous attempt cannot be treated as a conflict.
+        with self.assertRaises(ValueError):
+            verify(inventory, dict(writes, puts=66, conditional_puts=66))
+
     def test_independent_storage_requires_all_workers_and_exact_http_sum(self):
         def sample():
             row = self.sample("idle")
