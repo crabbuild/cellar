@@ -323,6 +323,8 @@ struct Inner {
     turn: Mutex<()>,
     service_batches: Option<Arc<service_batches::Writer>>,
     heartbeat_io: Arc<service_batches::HeartbeatIo>,
+    // Isolated from service, endpoint and operator reads.
+    managed_polls: Arc<service_observations::Queue<(Head, String)>>,
     service_reads: Arc<parking_lot::Mutex<FleetServiceReadStatus>>,
     node_claims: parking_lot::Mutex<Option<nodes::NodeClaims>>,
 }
@@ -398,6 +400,7 @@ impl FleetCatalog {
             inner: Arc::new(Inner {
                 bucket: self.inner.bucket.clone(),
                 heartbeat_io: self.inner.heartbeat_io.clone(),
+                managed_polls: self.inner.managed_polls.clone(),
                 service_reads: self.inner.service_reads.clone(),
                 service_batches: self
                     .inner
@@ -440,6 +443,9 @@ impl FleetCatalog {
             inner: Arc::new(Inner {
                 bucket: bucket.metered(domain.clone()),
                 heartbeat_io: Default::default(),
+                managed_polls: Arc::new(service_observations::Queue::collecting(
+                    nodes::POLL_COLLECT_MS,
+                )),
                 service_reads: Default::default(),
                 service_batches: None,
                 domain,

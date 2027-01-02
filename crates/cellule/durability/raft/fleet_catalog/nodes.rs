@@ -517,6 +517,7 @@ impl FleetHostAuthorization {
                 incarnation: source.incarnation,
                 turn: Mutex::new(()),
                 heartbeat_io: source.heartbeat_io.clone(),
+                managed_polls: source.managed_polls.clone(),
                 service_reads: source.service_reads.clone(),
                 service_batches: None,
                 node_claims: Default::default(),
@@ -582,6 +583,10 @@ impl FleetHostAuthorization {
         let verified = crate::bucket::CatalogPurpose::ManagedTrust
             .during(self.catalog.base_trust(previous, timeout))
             .await?;
+        self.check_running_trust(verified)
+    }
+
+    fn check_running_trust(&self, verified: FleetTrustSnapshot) -> Result<FleetTrustSnapshot> {
         self.require_running_successor(
             verified
                 .node(self.node)
@@ -785,6 +790,16 @@ impl FleetHostAuthorization {
     }
 }
 
+// Only recurring safety probes share a slot. Wake before the next
+// boundary on the catalog clock. Budget collection inside the old 250 ms
+// sleep, including on a single-host catalog or after a missed slot.
+const POLL_MS: u64 = 250;
+pub(super) const POLL_COLLECT_MS: u64 = 10;
+
+fn poll_delay(now: u64) -> Duration {
+    Duration::from_millis((POLL_MS - now % POLL_MS).saturating_sub(POLL_COLLECT_MS))
+}
+
 /// Separately budgeted metadata adapter with boot-scoped discovery renewal.
 #[derive(Clone)]
 pub(crate) struct FleetTrustReader {
@@ -810,6 +825,52 @@ impl FleetTrustReader {
         timeout: Duration,
     ) -> Result<FleetTrustSnapshot> {
         self.authorization.refresh_trust(previous, timeout).await
+    }
+
+    pub(crate) fn next_poll_delay(&self) -> Result<Duration> {
+        self.authorization
+            .catalog
+            .inner
+            .domain
+            .mono_ms()
+            .map(poll_delay)
+            .map_err(|_| FleetCatalogError::Closed)
+    }
+
+    // Seal the cohort before the pin GET. Each reader retains its own
+    // turn, absolute timeout, previous trust roots and running-boot check.
+    // Direct refresh, startup and recovery never enter this queue.
+    pub(crate) async fn poll(
+        &self,
+        previous: &FleetTrustSnapshot,
+        timeout: Duration,
+    ) -> Result<FleetTrustSnapshot> {
+        use crate::bucket::CatalogPurpose;
+        let catalog = &self.authorization.catalog;
+        let inner = catalog.inner.clone();
+        let group = service_observations::Group {
+            phase: CatalogPurpose::ManagedTrust,
+            generation: 0,
+        };
+        let read = catalog.run(timeout, async {
+            let source = inner.clone();
+            let (head, token) = inner
+                .managed_polls
+                .enqueue(&inner.domain, group, None, async move {
+                    let cut = source.current().await?;
+                    Ok((cut.head, cut.token))
+                })?
+                .await
+                .map_err(service_observations::failure)?;
+            let snapshot = inner.snapshot(head, token)?;
+            let verified = catalog.trust_at(&snapshot, Some(previous)).await?;
+            self.authorization.check_running_trust(verified)
+        });
+        inner
+            .domain
+            .run(CatalogPurpose::ManagedTrust.during(read))
+            .await
+            .map_err(|_| FleetCatalogError::Closed)?
     }
 
     pub(crate) async fn authorize_group_at_least(

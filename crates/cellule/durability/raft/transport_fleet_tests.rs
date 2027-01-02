@@ -140,6 +140,76 @@ async fn change(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn managed_polls_share_only_pending_io_and_check_each_owner() -> anyhow::Result<()> {
+    let fixture = Fixture::start(TransportOptions::default(), vec![]).await?;
+    let catalog = catalog(&fixture).await?;
+    let local = register(&catalog, &peer(1)?, fixture.log.storage_instance()?, 11).await?;
+    let other = register(
+        &catalog,
+        &peer(2)?,
+        cellule_logic::consensus::EngineInstanceId::new([33; 16])?,
+        12,
+    )
+    .await?;
+    let a = local.trust_reader();
+    let b = other.trust_reader();
+    let direct = a.independent();
+    let previous = local.trust_snapshot(TIMEOUT).await?;
+    let gets = || catalog.object_traffic().activity.managed_trust.gets;
+    let before = gets();
+    let (left, right, private) = tokio::join!(biased;
+        a.poll(&previous, TIMEOUT),
+        b.poll(&previous, TIMEOUT),
+        direct.refresh(Some(&previous), TIMEOUT),
+    );
+    for read in [left, right, private] {
+        assert_eq!(read?.revision(), previous.revision());
+    }
+    // A single pin and head for the timers, plus the independent pair.
+    assert_eq!(gets() - before, 4);
+    let before = gets();
+    let (expired, live) = tokio::join!(biased;
+        a.poll(&previous, Duration::from_millis(1)),
+        b.poll(&previous, TIMEOUT),
+    );
+    assert!(matches!(expired, Err(FleetCatalogError::Unconfirmed)));
+    assert_eq!(live?.revision(), previous.revision());
+    assert_eq!(gets() - before, 2);
+    let cut = catalog.read(TIMEOUT).await?;
+    let leaf = [64; 32];
+    catalog
+        .revoke_discovery_certificate(
+            &cut,
+            &FleetRequestIdentity {
+                id: [13; 16],
+                operation: [101; 16],
+                principal: "issuer".into(),
+                expected_revision: cut.revision(),
+            },
+            leaf,
+            TIMEOUT,
+        )
+        .await?;
+    let (left, right) = tokio::try_join!(a.poll(&previous, TIMEOUT), b.poll(&previous, TIMEOUT))?;
+    assert!(left.revoked(leaf) && right.revoked(leaf) && !previous.revoked(leaf));
+
+    // Even if both readers supply the same current cut, only the host
+    // with the superseded storage identity must reject its own binding.
+    change(&catalog, other.node(), 14, |record| {
+        record["storage_instance"] = serde_json::json!(vec![99; 16]);
+        record["epoch"] = serde_json::json!(2);
+    })
+    .await?;
+    let changed = local.trust_snapshot(TIMEOUT).await?;
+    let before = gets();
+    let (healthy, fenced) = tokio::join!(a.poll(&changed, TIMEOUT), b.poll(&changed, TIMEOUT));
+    assert!(healthy?.revoked(leaf));
+    assert!(matches!(fenced, Err(FleetCatalogError::Conflict)));
+    assert_eq!(gets() - before, 2);
+    fixture.close().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn rooted_trust_rejects_unenrolled_views_and_changed_pins() -> anyhow::Result<()> {
     let fixture = Fixture::start(TransportOptions::default(), vec![]).await?;
     let catalog = catalog(&fixture).await?;

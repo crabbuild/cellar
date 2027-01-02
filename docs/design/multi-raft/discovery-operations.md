@@ -77,10 +77,10 @@ Keep targeted routing. Never reset down timers or reuse a retired identity.
 
 ## Keep trust current
 
-Run a dedicated execution-domain task with reserved I/O capacity independent
-of endpoint queues. Schedule polls every 250 ms with randomized initial phase.
-Bound each attempt and coalesce overlapping ticks. An advisory notification
-can expedite one read, subject to the same rate limit.
+Keep each host’s safety task independent of endpoint and application queues.
+Read directly at startup. Align subsequent polls to 250 ms on the catalog clock.
+Within that interval, collect up to 64 timers sharing one catalog and execution domain for 10 ms.
+Seal before reading pin and head. Each host checks its own deadline, trust history and boot.
 
 | Observation | Required action |
 | --- | --- |
