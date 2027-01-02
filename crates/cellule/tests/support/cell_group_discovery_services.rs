@@ -174,11 +174,12 @@ impl Services {
             cut.discovery_partition(owners.first().map_or(first.spec.node, |o| o.local));
         let mut target = None;
         for n in 20_001..=20_000 + count {
+            // Gossip closes the advertised socket during suspension. Use the
+            // fixture's non-ephemeral ports for service boots too, so outgoing
+            // application connections cannot take a published rejoin address.
             let socket = first
                 .domain
-                .spawn_on(&cohort.remote, async {
-                    TcpListener::bind("127.0.0.1:0").await
-                })?
+                .spawn_on(&cohort.remote, first.discovery_listener())?
                 .await??;
             let tls = options(socket.local_addr()?)?;
             let id = NodeId::new(n.to_be_bytes())?;
@@ -204,9 +205,7 @@ impl Services {
                 let restart = if challenge {
                     let next = first
                         .domain
-                        .spawn_on(&cohort.remote, async {
-                            TcpListener::bind("127.0.0.1:0").await
-                        })?
+                        .spawn_on(&cohort.remote, first.discovery_listener())?
                         .await??;
                     Some((options(next.local_addr()?)?, next))
                 } else {
